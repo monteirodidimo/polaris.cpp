@@ -370,6 +370,7 @@ endif()
 llama_build_and_test(test-prism-hadamard-skip.cpp  LABEL "main behavior")
 
 llama_build(test-backend-ops.cpp LINK ggml)
+llama_build(test-argmax-exact.cpp LINK ggml)   # Polaris 1057
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 

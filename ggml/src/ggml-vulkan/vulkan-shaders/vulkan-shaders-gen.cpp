@@ -757,6 +757,10 @@ void process_shaders() {
             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
                 merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}), fp16, false, false, f16acc);
 
+            // Polaris 1059 (GGML_VK_POLARIS_FA_TAIL): the split-K reduction as the tail of the last workgroup (bindings 8 = dst, 9 = counters)
+            string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
+                merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"FA_TAIL", "1"}}), fp16, false, false, f16acc, "_tail");
+
             if (fp16) {
                 string_to_spv("flash_attn_f32_f16_dot2", "flash_attn.comp",
                     merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"DOT2_F16", "1"}}), fp16, false, false, f16acc);
@@ -877,6 +881,9 @@ void process_shaders() {
     string_to_spv("rms_norm_mul_rope_f32_f32", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"ROPE_D_TYPE", "float"}, {"RMS_NORM_ROPE_FUSION", "1"}}));
     string_to_spv("rms_norm_mul_rope_f32_f16", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"ROPE_D_TYPE", "float16_t"}, {"RMS_NORM_ROPE_FUSION", "1"}}));
     string_to_spv("rms_norm_back_f32", "rms_norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("rms_norm_w64_f32", "rms_norm_w64.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("rms_norm_s512_f32", "rms_norm_s512.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("l2_norm_w64_f32", "l2_norm_w64.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("l2_norm_f32", "l2_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
 
     string_to_spv("cpy_32", "copy.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
@@ -947,6 +954,10 @@ void process_shaders() {
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
 
+    // Polaris FA decode v2 (patch 1100): one shader, two KV types
+    string_to_spv("fa_dec_q8_w64", "fa_dec_q8_w64.comp", {});
+    string_to_spv("fa_dec_f16_w64", "fa_dec_q8_w64.comp", {{"KV_F16", "1"}});
+
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("fa_decode_ph1", "flash_attn_decode_phase_1.comp", {}, true, true, false, false);
     string_to_spv("fa_decode_ph2", "flash_attn_decode_phase_2.comp", {}, true, true, false, false);
@@ -980,6 +991,7 @@ void process_shaders() {
     string_to_spv("concat_i16", "concat.comp", {{"A_TYPE", "uint16_t"}, {"B_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("concat_i32", "concat.comp", {{"A_TYPE", "uint"}, {"B_TYPE", "uint"}, {"D_TYPE", "uint"}});
     string_to_spv("concat_i64", "concat.comp", {{"A_TYPE", "uvec2"}, {"B_TYPE", "uvec2"}, {"D_TYPE", "uvec2"}});
+    string_to_spv("concat_t_i32", "concat_t.comp", {{"A_TYPE", "uint"}, {"B_TYPE", "uint"}, {"D_TYPE", "uint"}});
 
     string_to_spv("upscale_f32", "upscale.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}});
 
@@ -1118,11 +1130,115 @@ void process_shaders() {
     string_to_spv("topk_radix_select_f32", "topk_radix_select.comp", {{"A_TYPE", "float"}});
 
     string_to_spv("argmax_f32", "argmax.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
+    string_to_spv("argmax_exact_f32", "argmax_exact.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
     string_to_spv("sum_rows_f32", "sum_rows.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_f32", "cross_entropy_loss.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+    // Polaris/GCN4 F32 split-K mat-vec for low-M matrices (ssm_alpha/ssm_beta pair), polaris.cpp src/shaders/f32_gemv_gcn.comp
+    string_to_spv("polaris_f32_gemv", "polaris_f32_gemv.comp", {});
+    // MC3 (patch 1026): NUM_COLS = 2..4 activation columns (UNROLL chosen for <= 48 VGPR)
+    string_to_spv("polaris_f32_gemv_c2", "polaris_f32_gemv.comp", {{"NUM_COLS", "2"}, {"UNROLL", "3"}});
+    string_to_spv("polaris_f32_gemv_c3", "polaris_f32_gemv.comp", {{"NUM_COLS", "3"}, {"UNROLL", "2"}});
+    string_to_spv("polaris_f32_gemv_c4", "polaris_f32_gemv.comp", {{"NUM_COLS", "4"}, {"UNROLL", "2"}});
+    // Polaris/GCN4 PTQ1_0 mat-vec on the "x4 rows" layout + in-place layout permutation (polaris.cpp)
+    string_to_spv("ptq1_0_x4_gemv",   "ptq1_0_x4_gemv.comp",   {});
+    string_to_spv("ptq1_0_x4_reduce", "ptq1_0_x4_reduce.comp", {});
+    string_to_spv("ptq1_0_x4_perm",   "ptq1_0_x4_perm.comp",   {});
+    // multi-column (MTP verification, ne11 = 2..4): LUT-in-LDS GEMV, partials [col][slice][row]
+    string_to_spv("ptq1_0_x4_gemv_lut_c2", "ptq1_0_x4_gemv_lut.comp", {{"NUM_COLS", "2"}, {"PART_COLMAJOR", "1"}, {"LUT_BUDGET", "24576"}, {"LUT_PPMAX", "26"}});
+    string_to_spv("ptq1_0_x4_gemv_lut_c3", "ptq1_0_x4_gemv_lut.comp", {{"NUM_COLS", "3"}, {"PART_COLMAJOR", "1"}, {"LUT_BUDGET", "24576"}, {"LUT_PPMAX", "26"}});
+    string_to_spv("ptq1_0_x4_gemv_lut_c4", "ptq1_0_x4_gemv_lut.comp", {{"NUM_COLS", "4"}, {"PART_COLMAJOR", "1"}, {"LUT_BUDGET", "24576"}, {"LUT_PPMAX", "26"}});
+    // LUT 3+2 per wave (lut32), weights in the IBCH layout ([ib][ch][rg], pc.ibmajor = 2), partials [col][slice][row]: shfl = tables in VGPR + subgroupShuffle (ne11 == 1),
+    // c1..c4 = tables in per-wave LDS (NUM_COLS = ne11). ptq1_0_x4_tperm = out-of-place transpose ggml <-> IBCH.
+    string_to_spv("ptq1_0_x4_gemv_l32_shfl", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "1"}, {"LUT32_LDS", "0"}, {"PART_COLMAJOR", "1"}});
+    string_to_spv("ptq1_0_x4_gemv_l32_c1", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "1"}, {"PART_COLMAJOR", "1"}});
+    string_to_spv("ptq1_0_x4_gemv_l32_c2", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "2"}, {"PART_COLMAJOR", "1"}});
+    string_to_spv("ptq1_0_x4_gemv_l32_c3", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "3"}, {"PART_COLMAJOR", "1"}});
+    string_to_spv("ptq1_0_x4_gemv_l32_c4", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "4"}, {"PART_COLMAJOR", "1"}});
+    string_to_spv("ptq1_0_x4_gemv_l32_c5", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "5"}, {"PART_COLMAJOR", "1"}});
+    string_to_spv("ptq1_0_x4_gemv_l32_c6", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "6"}, {"PART_COLMAJOR", "1"}});
+    string_to_spv("ptq1_0_x4_gemv_l32_c7", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "7"}, {"PART_COLMAJOR", "1"}});
+    string_to_spv("ptq1_0_x4_gemv_l32_c8", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "8"}, {"PART_COLMAJOR", "1"}});
+    // F2 (patch 1010, GGML_VK_POLARIS_TAIL=1): the same lut32 kernels with the split-K reduction folded into the last workgroup of each 1024-row block (no reduce dispatch)
+    string_to_spv("ptq1_0_x4_gemv_l32_shfl_tail", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "1"}, {"LUT32_LDS", "0"}, {"PART_COLMAJOR", "1"}, {"POLARIS_TAIL", "1"}});
+    for (int nc = 1; nc <= 8; ++nc) {
+        string_to_spv("ptq1_0_x4_gemv_l32_c" + std::to_string(nc) + "_tail", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", std::to_string(nc)}, {"PART_COLMAJOR", "1"}, {"POLARIS_TAIL", "1"}});
+    }
+    // 1145 PFD / 1148 TAIL-LITE (decode-gemv-v2.md 4.1/4.3): opt-in variants of the N=1 (shfl) and N=2 tail kernels, selected at device init by GGML_VK_POLARIS_PFD=2|3 / GGML_VK_POLARIS_TAIL_LITE=1
+    for (int v = 1; v < 6; ++v) {   // 1 = pf2, 2 = pf3, 3 = lite, 4 = pf2+lite, 5 = pf3+lite
+        const int pfd = (v % 3 == 0) ? 1 : (v % 3) + 1;
+        const bool lite = v >= 3;
+        const std::string sfx = std::string(pfd == 2 ? "_pf2" : (pfd == 3 ? "_pf3" : "")) + (lite ? "_lite" : "");
+        std::map<std::string, std::string> d1 = {{"NUM_COLS", "1"}, {"LUT32_LDS", "0"}, {"PART_COLMAJOR", "1"}, {"POLARIS_TAIL", "1"}, {"LUT32_PFD", std::to_string(pfd)}, {"POLARIS_TAILLITE", lite ? "1" : "0"}};
+        string_to_spv("ptq1_0_x4_gemv_l32_shfl_tail" + sfx, "ptq1_0_x4_gemv_lut32.comp", d1);
+        d1["POLARIS_MM"] = "1";
+        string_to_spv("ptq1_0_x4_gemv_mm_shfl_tail" + sfx, "ptq1_0_x4_gemv_lut32.comp", d1);
+    }
+    for (int mm = 0; mm < 2; ++mm) {   // N=2 (tail_max_cols default 2): TAIL-LITE only
+        std::map<std::string, std::string> d2 = {{"NUM_COLS", "2"}, {"PART_COLMAJOR", "1"}, {"POLARIS_TAIL", "1"}, {"POLARIS_TAILLITE", "1"}};
+        if (mm) d2["POLARIS_MM"] = "1";
+        string_to_spv(std::string(mm ? "ptq1_0_x4_gemv_mm_c2_tail_lite" : "ptq1_0_x4_gemv_l32_c2_tail_lite"), "ptq1_0_x4_gemv_lut32.comp", d2);
+    }
+    string_to_spv("ptq1_0_x4_tperm", "ptq1_0_x4_tperm.comp", {});
+    string_to_spv("ptq1_0_pf", "ptq1_0_pf.comp", {});   // patch 1006
+    string_to_spv("ptq1_0_pf2", "ptq1_0_pf2.comp", {{"NT", "8"}, {"KC", "16"}});   // patch 1040 (P1-F, docs/arch/prefill-p1-gemm.md)
+    string_to_spv("ptq1_0_pf_yq", "ptq1_0_pf_yq.comp", {});   // patch 1044 (int8 activation prep)
+    string_to_spv("ptq1_0_pf_s8", "ptq1_0_pf_s8.comp", {});   // patch 1044 (P1-S, SWAR int8 prefill GEMM, docs/arch/prefill-p1-gemm.md S4)
+    string_to_spv("ptq1_0_pf_l8", "ptq1_0_pf_l8.comp", {});   // patch 1064 (P1-L, ternary LUT prefill GEMM, docs/arch/prefill-ternary-lut.md)
+    // patch 1069 (P1-L16, docs/arch/prefill-p1l-quality.md S5): int16 activations scaled by the L1 norm; F2 (2 flush units, the default) and F1 (1 unit, the fallback). Prep and GEMM must share FLUSHU
+    string_to_spv("ptq1_0_pf_yq16",   "ptq1_0_pf_yq.comp", {{"L16", "1"}, {"FLUSHU", "2"}});
+    string_to_spv("ptq1_0_pf_yq16f1", "ptq1_0_pf_yq.comp", {{"L16", "1"}, {"FLUSHU", "1"}});
+    string_to_spv("ptq1_0_pf_l16",    "ptq1_0_pf_l8.comp", {{"L16", "1"}, {"FLUSHU", "2"}});
+    string_to_spv("ptq1_0_pf_l16f1",  "ptq1_0_pf_l8.comp", {{"L16", "1"}, {"FLUSHU", "1"}});
+    // patch 1074 (V16, docs/arch/mtp-verify-v2.md S10.4): integer-table GEMV with L16 activations quantised in the kernel, NUM_COLS 1..4, 2 rows per lane (V16_R = 2), F2 (default) and F1 flush units. GGML_VK_POLARIS_V16=1|f1
+    for (int nc = 1; nc <= 4; ++nc) {
+        for (const char * fl : {"2", "1"}) {
+            const std::string sfx = std::string(fl) == "2" ? "v16" : "v16f1";
+            const std::string c = std::to_string(nc);
+            const std::map<std::string, std::string> base = {{"NUM_COLS", c}, {"PART_COLMAJOR", "1"}, {"V16", "1"}, {"V16_R", "2"}, {"FLUSHU", fl}};
+            auto with = [&](std::initializer_list<std::pair<const std::string, std::string>> extra) { auto m = base; for (auto & e : extra) { m[e.first] = e.second; } return m; };
+            string_to_spv("ptq1_0_x4_gemv_" + sfx + "_c" + c, "ptq1_0_x4_gemv_lut32.comp", with({}));
+            string_to_spv("ptq1_0_x4_gemv_" + sfx + "_c" + c + "_tail", "ptq1_0_x4_gemv_lut32.comp", with({{"POLARIS_TAIL", "1"}}));
+            string_to_spv("ptq1_0_x4_gemv_mm_" + sfx + "_c" + c, "ptq1_0_x4_gemv_lut32.comp", with({{"POLARIS_MM", "1"}}));
+            string_to_spv("ptq1_0_x4_gemv_mm_" + sfx + "_c" + c + "_tail", "ptq1_0_x4_gemv_lut32.comp", with({{"POLARIS_MM", "1"}, {"POLARIS_TAIL", "1"}}));
+        }
+    }
+    // patch 1074b (F2): ne11 = 1 with 4 rows per lane (V16_R = 4, 1024 rows per WG, F2 flush units only); same split-K plan, same bits. GGML_VK_POLARIS_V16_R4_N1=1
+    {
+        const std::map<std::string, std::string> b4 = {{"NUM_COLS", "1"}, {"PART_COLMAJOR", "1"}, {"V16", "1"}, {"V16_R", "4"}, {"FLUSHU", "2"}};
+        auto w4 = [&](std::initializer_list<std::pair<const std::string, std::string>> extra) { auto m = b4; for (auto & e : extra) { m[e.first] = e.second; } return m; };
+        string_to_spv("ptq1_0_x4_gemv_v16_c1_r4", "ptq1_0_x4_gemv_lut32.comp", w4({}));
+        string_to_spv("ptq1_0_x4_gemv_v16_c1_r4_tail", "ptq1_0_x4_gemv_lut32.comp", w4({{"POLARIS_TAIL", "1"}}));
+        string_to_spv("ptq1_0_x4_gemv_mm_v16_c1_r4", "ptq1_0_x4_gemv_lut32.comp", w4({{"POLARIS_MM", "1"}}));
+        string_to_spv("ptq1_0_x4_gemv_mm_v16_c1_r4_tail", "ptq1_0_x4_gemv_lut32.comp", w4({{"POLARIS_MM", "1"}, {"POLARIS_TAIL", "1"}}));
+    }
+    // F1: multi-matrix GEMV (POLARIS_MM, ibmajor 2 only) + its reduce. mm_shfl = ne11 1 shuffle kernel (default N1), mm_c1..c8 = LDS kernels.
+    string_to_spv("ptq1_0_x4_gemv_mm_shfl", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "1"}, {"LUT32_LDS", "0"}, {"PART_COLMAJOR", "1"}, {"POLARIS_MM", "1"}});
+    for (int nc = 1; nc <= 8; ++nc) {
+        string_to_spv("ptq1_0_x4_gemv_mm_c" + std::to_string(nc), "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", std::to_string(nc)}, {"PART_COLMAJOR", "1"}, {"POLARIS_MM", "1"}});
+    }
+    string_to_spv("ptq1_0_x4_reduce_mm", "ptq1_0_x4_reduce_mm.comp", {});
+    // F2-MMAT (patch 1016): multi-matrix GEMV + split-K tail (POLARIS_MM and POLARIS_TAIL together)
+    string_to_spv("ptq1_0_x4_gemv_mm_shfl_tail", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", "1"}, {"LUT32_LDS", "0"}, {"PART_COLMAJOR", "1"}, {"POLARIS_MM", "1"}, {"POLARIS_TAIL", "1"}});
+    for (int nc = 1; nc <= 8; ++nc) {
+        string_to_spv("ptq1_0_x4_gemv_mm_c" + std::to_string(nc) + "_tail", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", std::to_string(nc)}, {"PART_COLMAJOR", "1"}, {"POLARIS_MM", "1"}, {"POLARIS_TAIL", "1"}});
+    }
+    // MC1 (patch 1025): LUT243 kernels (workgroup-shared 243-entry tables, ne11 = 2..4); LUT32_PF=0 keeps NC=2 at 40 VGPR (6 waves/SIMD)
+    for (int nc = 2; nc <= 4; ++nc) {
+        const std::string n = std::to_string(nc);
+        string_to_spv("ptq1_0_x4_gemv_l243_c" + n,         "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", n}, {"PART_COLMAJOR", "1"}, {"LUT243", "1"}, {"LUT32_PF", "0"}});
+        string_to_spv("ptq1_0_x4_gemv_l243_c" + n + "_tail", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", n}, {"PART_COLMAJOR", "1"}, {"LUT243", "1"}, {"LUT32_PF", "0"}, {"POLARIS_TAIL", "1"}});
+        string_to_spv("ptq1_0_x4_gemv_mm_l243_c" + n,      "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", n}, {"PART_COLMAJOR", "1"}, {"LUT243", "1"}, {"LUT32_PF", "0"}, {"POLARIS_MM", "1"}});
+        string_to_spv("ptq1_0_x4_gemv_mm_l243_c" + n + "_tail", "ptq1_0_x4_gemv_lut32.comp", {{"NUM_COLS", n}, {"PART_COLMAJOR", "1"}, {"LUT243", "1"}, {"LUT32_PF", "0"}, {"POLARIS_MM", "1"}, {"POLARIS_TAIL", "1"}});
+    }
+    string_to_spv("ptq1_0_x4_glu_fwht", "ptq1_0_x4_glu_fwht.comp", {});   // F3b
     string_to_spv("fwht_f32", "fwht.comp", {});
     string_to_spv("fwht_signed_f32", "fwht.comp", {{"FWHT_SIGNED", "1"}});
+    string_to_spv("fwht_signed_w256_f32", "fwht_signed_w256.comp", {});
+    string_to_spv("rfw_signed_w256_f32", "rfw_signed_w256.comp", {});
+    string_to_spv("rfw_signed_w256_emu_f32", "rfw_signed_w256.comp", {{"RFW_EMU", "1"}});   // test only (lavapipe, subgroup 8)
+    string_to_spv("gdnout_w256_f32", "gdnout_w256.comp", {});   // F-2 (patch 1034)
+    string_to_spv("gdnout_w256_emu_f32", "gdnout_w256.comp", {{"GDNOUT_EMU", "1"}});   // test only (lavapipe, subgroup 8)
     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"FWHT_SHMEM", "1"}});
     string_to_spv("fwht_f16", "fwht.comp", {{"FWHT_F16", "1"}});
     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"FWHT_F16", "1"}, {"FWHT_SHMEM", "1"}});
@@ -1177,6 +1293,22 @@ void process_shaders() {
     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
     string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
     string_to_spv("gated_delta_net_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
+    // Polaris: state read from / written to the recurrent cache in place (GET_ROWS + CPY elided by the backend)
+    string_to_spv("gated_delta_net_f32_ip", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_INPLACE", "1"}}));
+    string_to_spv("gated_delta_net_f32_ip_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_INPLACE", "1"}}));
+    string_to_spv("gated_delta_net_f32_ip_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_INPLACE", "1"}}));
+    // Polaris GDN design B: bit-exact 16 lanes/column variant of gated_delta_net_f32_ip for S_V = 128 (patch 1007)
+    string_to_spv("gated_delta_net_b_ip", "gated_delta_net_b.comp", base_dict);
+    // Polaris F-4 (patch 1036): raw gates computed inside the GDN shaders (S_V = 128, KDA = 0 only; created only when GGML_VK_POLARIS_GDNRAW=1)
+    string_to_spv("gated_delta_net_f32_raw", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_RAW", "1"}}));
+    string_to_spv("gated_delta_net_f32_raw_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_RAW", "1"}}));
+    string_to_spv("gated_delta_net_f32_raw_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_RAW", "1"}}));
+    string_to_spv("gated_delta_net_f32_ip_raw", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_INPLACE", "1"}, {"GDN_RAW", "1"}}));
+    string_to_spv("gated_delta_net_f32_ip_raw_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_INPLACE", "1"}, {"GDN_RAW", "1"}}));
+    string_to_spv("gated_delta_net_f32_ip_raw_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_INPLACE", "1"}, {"GDN_RAW", "1"}}));
+    string_to_spv("gated_delta_net_b_ip_raw", "gated_delta_net_b.comp", merge_maps(base_dict, {{"GDN_RAW", "1"}}));
+    // Polaris F-3 GDN-CONV v2 (patch 1035)
+    string_to_spv("gdn_conv", "gdn_conv.comp", base_dict);
 
     string_to_spv("opt_step_adamw_f32", "opt_step_adamw.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
     string_to_spv("opt_step_sgd_f32", "opt_step_sgd.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));

@@ -1,0 +1,165 @@
+#version 450
+// Polaris/GCN4 PTQ1_0 mat-vec (kernels K1+K2+K3), integrated from polaris.cpp src/shaders/ptq1_0_gemv_gcn.comp.
+// Weights MUST be in the "x4 rows" layout (see ggml-vulkan.cpp ggml_vk_ptq1_x4_* and ptq1_0_x4_perm.comp).
+// Single column (NUM_COLS == 1) for now; the host routes ne11 > 1 to the original path.
+#ifndef NUM_COLS
+#define NUM_COLS 1
+#endif
+#if NUM_COLS != 1
+#error "ptq1_0_x4_gemv.comp: multi-column variant not implemented yet"
+#endif
+// polaris.cpp -- GEMV PTQ1_0 para gfx803 (GCN4, wave64, RADV/ACO).  Dono: Sonnet (src/shaders).
+// y[N] = W[N x K] * x[K],  W em PTQ1_0 repackado K2-R4 (ver src/repack/ptq1_0_x4.h).
+//
+// K1  y residente em VGPR: cada lane guarda os 20 floats de ativacao do seu "item" (uma palavra
+//     de 32 bits do bloco = 20 pesos) e percorre MUITAS linhas; y e lido 1x por wave por fatia.
+// K2  1 load uvec4 (dwordx4) por lane e grupo de 4 linhas; 1008 B contiguos por wave.
+// K3  trit = byte 1/3 de v*3 (v_cvt_f32_ubyte1/3); mul por constante com operando < 2^24
+//     (v_mul_u32_u24); sem shift/mascara extra alem da mascara 0x00FF00FF do proximo passo.
+// FP32 em toda a acumulacao. Sem atomicos, sem espera ativa.
+//
+// Mapeamento (uniforme, sem desvio de decode):
+//   wave64 = 63 lanes uteis: lane = 7*b + c, b = 0..8 (bloco da fatia), c = 0..6 (chunk do bloco).
+//   c = 0..5 : palavra w_c (4 bytes x 5 trits = 20 pesos). c = 6 : qh (8 pesos) + d.
+//   Fatia s = 9 blocos consecutivos (1152 pesos). K=5120 -> 5 fatias (ultima com 4 blocos);
+//   K=17408 -> 16 fatias. Cada wave emite 1 parcial por linha e fatia -> ptq1_0_gemv_reduce.comp
+//   soma as fatias em ordem fixa (deterministico).
+//   Workgroup = 4 waves INDEPENDENTES (sem barrier, sem LDS); cada wave trata rg_per_wave grupos de
+//   4 linhas. Exige subgroupSize == 64 (host faz assert; AGENTS.md 7.3).
+//
+// Correcao -ysum (como no fork, mul_mat_vec_ptq1_0.comp): w = (trit-1)*d  =>
+//   sum w*y = d * (sum trit*y - sum y), por bloco. O d vem da lane c==6 do bloco via
+//   subgroupShuffle (ds_bpermute) 1x por linha e grupo; ysum e constante por lane (residente).
+//
+// DECODE_TELESCOPED=0 (default): recorrencia literal do fork  trit_n = byte1(v_n*3), v_{n+1} = (v_n*3)&0xFF.
+// DECODE_TELESCOPED=1: trit_n = P_{n+1} - 3*P_n com P_m = floor(b*3^m/256) = byte1(b*3^m);
+//   sum_n trit_n*y_n = sum_{m=1..5} P_m*(y_{m-1} - 3*y_m) (y_5 = 0). Os coeficientes sao
+//   pre-computados 1x (residentes) -> sem mascara por passo, 1 mul + 1 cvt + 1 fma por peso/par.
+//   Risco numerico: P ate 242 e coeficientes ate 4|y| (cancelamento); medir max_rel_error.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef DECODE_TELESCOPED
+#define DECODE_TELESCOPED 0
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer W  { uvec4 w[]; };      // layout K2-R4, chunks de 16 B
+layout(binding = 1) readonly buffer Y  { float y[]; };
+layout(binding = 1) readonly buffer Y4 { vec4 y4[]; };      // mesma memoria, loads dwordx4
+layout(binding = 2) writeonly buffer P { float part[]; };   // [n_slices][n_rows]
+
+layout(push_constant) uniform PC {
+    uint nb;           // K / 128
+    uint n_rows;       // N (multiplo de 4)
+    uint rg_per_wave;  // grupos de 4 linhas por wave
+    uint n_slices;     // ceil(nb / 9)   (informativo)
+} pc;
+
+const uint BLOCKS_PER_SLICE = 9u;   // 9 * 7 = 63 lanes
+const uint MASK = 0x00FF00FFu;
+
+// Offset do elemento (dentro do bloco) do byte 0 da palavra k para o trit t (ptq1_0_x4.h).
+uint word_base(const uint k, const uint t) {
+    return k < 4u ? 4u * k + 16u * t : 80u + 4u * (k - 4u) + 8u * t;
+}
+
+void main() {
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint wave  = gl_WorkGroupID.y * 4u + gl_SubgroupID;
+    const uint slice = gl_WorkGroupID.x;
+    const uint n_rg  = pc.n_rows >> 2u;
+    const uint rg0   = wave * pc.rg_per_wave;
+    if (rg0 >= n_rg) return;                       // uniforme na wave
+    const uint rg1   = min(n_rg, rg0 + pc.rg_per_wave);
+
+    const uint bl = lane / 7u;                     // bloco dentro da fatia (0..9)
+    const uint c  = lane - bl * 7u;                // chunk (0..6); lane 63 -> bl = 9, c = 0
+    const uint ib = slice * BLOCKS_PER_SLICE + bl;
+    const bool act = (lane < 63u) && (ib < pc.nb);
+    const uint src_d = min(bl * 7u + 6u, 63u);     // lane que guarda d do meu bloco
+
+    // ---- K1: y residente (20 floats) ------------------------------------------------------
+    // slot x = byte0 (ev.lo), y = byte1 (od.lo), z = byte2 (ev.hi), w = byte3 (od.hi)
+    vec4 yv[5];
+    [[unroll]] for (uint t = 0u; t < 5u; ++t) yv[t] = vec4(0.0);
+    if (act) {
+        const uint eb = ib * 128u;
+        if (c < 6u) {
+            [[unroll]] for (uint t = 0u; t < 5u; ++t)
+                yv[t] = y4[(eb + word_base(c, t)) >> 2u];
+        } else {
+            // qh: elemento 120 + 2t + h  <->  ev.lo (h=0) / ev.hi (h=1); od carrega d -> y = 0
+            const vec4 a = y4[(eb + 120u) >> 2u];   // t=0 (120,121), t=1 (122,123)
+            const vec4 b = y4[(eb + 124u) >> 2u];   // t=2 (124,125), t=3 (126,127)
+            yv[0] = vec4(a.x, 0.0, a.y, 0.0);
+            yv[1] = vec4(a.z, 0.0, a.w, 0.0);
+            yv[2] = vec4(b.x, 0.0, b.y, 0.0);
+            yv[3] = vec4(b.z, 0.0, b.w, 0.0);
+        }
+    }
+    float ysum = 0.0;
+    [[unroll]] for (uint t = 0u; t < 5u; ++t) ysum += (yv[t].x + yv[t].y) + (yv[t].z + yv[t].w);
+
+#if DECODE_TELESCOPED
+    vec4 cm[5];   // cm[m-1] = y_{m-1} - 3*y_m, y_5 = 0
+    [[unroll]] for (uint m = 0u; m < 4u; ++m) cm[m] = yv[m] - 3.0 * yv[m + 1u];
+    cm[4] = yv[4];
+#endif
+
+    // ---- loop sobre grupos de 4 linhas -----------------------------------------------------
+    for (uint rg = rg0; rg < rg1; ++rg) {
+        // K2: 1 load dwordx4 (palavra c das 4 linhas do grupo, bloco ib)
+        uvec4 ch = uvec4(0u);
+        if (act) ch = w[(rg * pc.nb + ib) * 7u + c];
+
+        float v[4];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uint wd = ch[r];
+            // d (f16) esta na lane c==6 do bloco, nos bytes 1 e 3 da palavra
+            const uint dw  = subgroupShuffle(wd, src_d);
+            const uint d16 = ((dw >> 8u) & 0xFFu) | ((dw >> 16u) & 0xFF00u);
+            const float d  = unpackHalf2x16(d16).x;
+
+            uint ev = wd & MASK;               // bytes 0 e 2
+            uint od = (wd >> 8u) & MASK;       // bytes 1 e 3
+            float acc = 0.0;
+#if !DECODE_TELESCOPED
+            [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+                const uint me = ev * 3u;       // v_mul_u32_u24 (ev < 2^24)
+                const uint mo = od * 3u;
+                acc = fma(float((me >> 8u) & 0xFFu), yv[t].x, acc);   // v_cvt_f32_ubyte1
+                acc = fma(float((mo >> 8u) & 0xFFu), yv[t].y, acc);
+                acc = fma(float(me >> 24u),          yv[t].z, acc);   // v_cvt_f32_ubyte3
+                acc = fma(float(mo >> 24u),          yv[t].w, acc);
+                ev = me & MASK;
+                od = mo & MASK;
+            }
+#else
+            const uint K3[5] = uint[5](3u, 9u, 27u, 81u, 243u);
+            [[unroll]] for (uint m = 0u; m < 5u; ++m) {
+                const uint ue = ev * K3[m];    // < 255*243 < 2^16 por lane
+                const uint uo = od * K3[m];
+                acc = fma(float((ue >> 8u) & 0xFFu), cm[m].x, acc);
+                acc = fma(float((uo >> 8u) & 0xFFu), cm[m].y, acc);
+                acc = fma(float(ue >> 24u),          cm[m].z, acc);
+                acc = fma(float(uo >> 24u),          cm[m].w, acc);
+            }
+#endif
+            v[r] = d * (acc - ysum);
+        }
+
+        // reducao da wave: 4 linhas; lane r escreve a linha r do grupo
+        const float t0 = subgroupAdd(v[0]);
+        const float t1 = subgroupAdd(v[1]);
+        const float t2 = subgroupAdd(v[2]);
+        const float t3 = subgroupAdd(v[3]);
+        if (lane < 4u) {
+            const float val = lane == 0u ? t0 : (lane == 1u ? t1 : (lane == 2u ? t2 : t3));
+            part[slice * pc.n_rows + rg * 4u + lane] = val;
+        }
+    }
+}

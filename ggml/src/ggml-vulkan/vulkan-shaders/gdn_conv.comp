@@ -1,0 +1,122 @@
+#version 450
+// Polaris F-3 GDN-CONV v2 (patch 1035, GGML_VK_POLARIS_GDNCONV=1): the conv chain of a Gated DeltaNet layer in ONE dispatch
+//   GET_ROWS(conv cache, idx) + CONCAT(state, qkv^T) + K x CPY(conv-state window -> cache row) + SSM_CONV + SILU + L2_NORM(q, k)
+// (the gates are NOT here: F-4, patch 1036, computes them inside the GDN shader).
+// Bit-exact with the original shaders: the same GLSL expressions in the same order (ssm_conv.comp nc == 4: dot4, then silu = s / (1 + exp(-s));
+// l2_norm.comp with ne00 = 128, BLOCK_SIZE = 512: the s = 256 and 128 levels add exact zeros, so the order is the tree s = 64, 32, ..., 1).
+// Fixes of the failed 1017 (docs/arch/fusion-plan-v2.md section 7):
+//   * every thread reads the WHOLE window of its channel (the 3 state floats + the n_t new values) into registers BEFORE it writes any state slot;
+//   * n_t = 1..4: token t uses the window [t .. t + 3] of [s0 s1 s2 x0 x1 x2 x3]; the K state slots are windows of the same array (s_idx from the CPY views);
+//   * the source row is data_idx[0] (the state_copy entry of the sequence), not kv_head; the cache rows written are given by out_rel (CPY views).
+// 64 threads per workgroup. WG w < n_qk_wg: one q/k head (channels tid and tid + 64 of the head); then n_v_wg workgroups of 128 v channels.
+// One thread owns the 3 conv-state floats of its channel in every row, so source and destination rows may coincide without a race.
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uvec4 out_rel;       // per slot k < K: float offset (from the start of the cache binding) of the row the slot is written to
+    uvec4 s_idx;         // per slot k < K: first element of the 3-float window inside [s0 s1 s2 x0 x1 x2 x3]
+    uint n_t;            // tokens (1..4)
+    uint K;              // slots written (1..4)
+    uint conv_ch;        // conv channels
+    uint qk_ch;          // q + k channels (a multiple of 128)
+    uint row_stride;     // floats between two cache rows
+    uint w_stride;       // floats between two channels of the conv weights
+    uint x_s0, x_s1;     // qkv input strides (floats) for (token, channel)
+    uint v_t_stride;     // floats between two tokens of the SILU output
+    uint l2_t_stride;    // floats between two tokens of the L2 output
+    uint x_off, w_off, cache_off, idx_off, v_off, l2_off;   // descriptor misalignment of each binding (floats; ints for idx)
+    float eps;
+};
+
+layout(binding = 0) readonly buffer XBuf     { float data_x[];     };
+layout(binding = 1) readonly buffer WBuf     { float data_w[];     };
+layout(binding = 2)          buffer CacheBuf { float data_cache[]; };
+layout(binding = 3) readonly buffer IdxBuf   { int   data_idx[];   };
+layout(binding = 4)          buffer VOut     { float data_v[];     };
+layout(binding = 5)          buffer L2Out    { float data_l2[];    };
+
+shared float sum[128];
+
+float pick(float m0, float m1, float m2, float m3, float m4, float m5, float m6, uint i) {
+    return i == 0u ? m0 : i == 1u ? m1 : i == 2u ? m2 : i == 3u ? m3 : i == 4u ? m4 : i == 5u ? m5 : m6;
+}
+
+// conv + silu of one channel at one token, exactly the arithmetic of ssm_conv.comp (nc == 4, APPLY_SILU) / unary.comp (silu)
+float conv_silu(vec4 win, vec4 w) {
+    float s = dot(win, w);
+    return s / (1.0f + exp(-s));
+}
+
+void main() {
+    const uint wg  = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n_qk_wg = qk_ch / 128u;
+
+    const uint row = cache_off + uint(data_idx[idx_off]) * row_stride;
+    const bool is_qk = wg < n_qk_wg;
+
+    float r[2][4];   // silu(conv) per local channel and token
+    [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+        const uint c = wg * 128u + tid + 64u * e;
+        const uint cb = row + c * 3u;
+        // the whole window of the channel first (state + new tokens), then the slots
+        const float a0 = data_cache[cb], a1 = data_cache[cb + 1u], a2 = data_cache[cb + 2u];
+        const uint wb = w_off + c * w_stride;
+        const vec4 w = vec4(data_w[wb], data_w[wb + 1u], data_w[wb + 2u], data_w[wb + 3u]);
+        const uint xb = x_off + c * x_s1;
+        const float x0 = data_x[xb];
+        const float x1 = n_t > 1u ? data_x[xb + x_s0] : 0.0f;
+        const float x2 = n_t > 2u ? data_x[xb + 2u * x_s0] : 0.0f;
+        const float x3 = n_t > 3u ? data_x[xb + 3u * x_s0] : 0.0f;
+        r[e][0] = conv_silu(vec4(a0, a1, a2, x0), w);
+        r[e][1] = n_t > 1u ? conv_silu(vec4(a1, a2, x0, x1), w) : 0.0f;
+        r[e][2] = n_t > 2u ? conv_silu(vec4(a2, x0, x1, x2), w) : 0.0f;
+        r[e][3] = n_t > 3u ? conv_silu(vec4(x0, x1, x2, x3), w) : 0.0f;
+        // conv-state slots: window [s_idx, s_idx + 3) of [a0 a1 a2 x0 x1 x2 x3]
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            if (k < K) {
+                const uint si = s_idx[k];
+                const uint ob = out_rel[k] + c * 3u;
+                data_cache[ob]      = pick(a0, a1, a2, x0, x1, x2, x3, si);
+                data_cache[ob + 1u] = pick(a0, a1, a2, x0, x1, x2, x3, si + 1u);
+                data_cache[ob + 2u] = pick(a0, a1, a2, x0, x1, x2, x3, si + 2u);
+            }
+        }
+    }
+
+    if (!is_qk) {
+        [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+            const uint c = wg * 128u + tid + 64u * e;
+            [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                if (t < n_t) {
+                    data_v[v_off + t * v_t_stride + c] = r[e][t];
+                }
+            }
+        }
+        return;
+    }
+
+    // L2 norm of the 128 values of head wg at every token: l2_norm.comp with ne00 = 128, BLOCK_SIZE = 512
+    // (sum[i] = x_i * x_i for i < 128, zero above; the 256 and 128 levels add zeros; then the levels 64 .. 1)
+    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+        if (t < n_t) {
+            sum[tid]       = r[0][t] * r[0][t];
+            sum[tid + 64u] = r[1][t] * r[1][t];
+            barrier();
+            sum[tid] += sum[tid + 64u];
+            barrier();
+            [[unroll]] for (uint s = 32u; s > 0; s >>= 1) {
+                if (tid < s) {
+                    sum[tid] += sum[tid + s];
+                }
+                barrier();
+            }
+            const float scale = 1.0f / max(sqrt(sum[0]), eps);
+            barrier();
+            data_l2[l2_off + t * l2_t_stride + wg * 128u + tid]       = scale * r[0][t];
+            data_l2[l2_off + t * l2_t_stride + wg * 128u + tid + 64u] = scale * r[1][t];
+        }
+    }
+}

@@ -179,15 +179,19 @@ void main() {
         if (idx >= p.ne) {
             continue;
         }
-        uint i00, i01, i02, i03;
-        get_indices(idx, i00, i01, i02, i03);
+        uint ia = idx, ib = idx, id = idx;
+        if (!is_contig()) {
+            uint i00, i01, i02, i03;
+            get_indices(idx, i00, i01, i02, i03);
+            ia = src0_idx(i00, i01, i02, i03); ib = src1_idx(i00, i01, i02, i03); id = dst_idx(i00, i01, i02, i03);
+        }
 
         if (op_on_b) {
-            data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] =
-                D_TYPE(FLOAT_TYPE(OP(float(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]))) * FLOAT_TYPE(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]));
+            data_d[get_doffset() + id] =
+                D_TYPE(FLOAT_TYPE(OP(float(data_b[get_boffset() + ib]))) * FLOAT_TYPE(data_a[get_aoffset() + ia]));
         } else {
-            data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] =
-                D_TYPE(FLOAT_TYPE(OP(float(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]))) * FLOAT_TYPE(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]));
+            data_d[get_doffset() + id] =
+                D_TYPE(FLOAT_TYPE(OP(float(data_a[get_aoffset() + ia]))) * FLOAT_TYPE(data_b[get_boffset() + ib]));
         }
 
         idx += num_threads;
@@ -197,8 +201,9 @@ void main() {
         return;
     }
 
-    const uint a_idx = get_aoffset() + src0_idx(idx);
-    const uint d_idx = get_doffset() + dst_idx(idx);
+    const bool contig = is_contig();   // patch 1062
+    const uint a_idx = get_aoffset() + (contig ? idx : src0_idx(idx));
+    const uint d_idx = get_doffset() + (contig ? idx : dst_idx(idx));
 
     data_d[d_idx] = D_TYPE(OP(float(data_a[a_idx])));
 #endif

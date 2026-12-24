@@ -1,0 +1,43 @@
+#version 450
+// In-place band permutation of a PTQ1_0 weight tensor between the ggml layout and the "x4 rows" layout
+// (polaris.cpp src/repack/ptq1_0_x4.h). One workgroup per band of 4 rows; a band is nb*112 B in both layouts
+// (nb = K/128 blocks per row), so it is staged through LDS and written back over the same bytes.
+//   dir == 0: ggml -> x4   (band word o = (blk*7 + c)*4 + r)
+//   dir == 1: x4 -> ggml   (band word o = (r*nb + blk)*7 + c)
+// Word c == 6 swaps bytes 1 and 2 (ggml: qh0|qh1|dlo|dhi, x4: qh0|dlo|qh1|dhi); the swap is an involution.
+// Requires nb*28 <= 8192 words (32 KB of LDS), i.e. K <= 37376.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer WI { uint wi[]; };   // source (may alias the destination: in-place)
+layout(binding = 1) writeonly buffer WO { uint wo[]; };  // destination
+layout(push_constant) uniform PC { uint nb; uint dir; } pc;
+shared uint tmp[8192];
+uint swap12(const uint v) {
+    return (v & 0xFF0000FFu) | ((v >> 8u) & 0x0000FF00u) | ((v << 8u) & 0x00FF0000u);
+}
+void main() {
+    const uint nwords = pc.nb * 28u;
+    const uint base = gl_WorkGroupID.x * nwords;
+    const uint lid = gl_LocalInvocationID.x;
+    for (uint i = lid; i < nwords; i += 256u) tmp[i] = wi[base + i];
+    barrier();
+    for (uint o = lid; o < nwords; o += 256u) {
+        uint src;
+        uint c;
+        if (pc.dir == 0u) {
+            const uint r = o & 3u;
+            const uint cc = o >> 2u;
+            const uint blk = cc / 7u;
+            c = cc - blk * 7u;
+            src = (r * pc.nb + blk) * 7u + c;
+        } else {
+            const uint cc = o / 7u;
+            c = o - cc * 7u;
+            const uint r = cc / pc.nb;
+            const uint blk = cc - r * pc.nb;
+            src = (blk * 7u + c) * 4u + r;
+        }
+        uint v = tmp[src];
+        if (c == 6u) v = swap12(v);
+        wo[base + o] = v;
+    }
+}

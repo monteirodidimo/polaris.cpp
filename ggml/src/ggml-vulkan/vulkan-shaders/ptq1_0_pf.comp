@@ -1,0 +1,161 @@
+#version 450
+// polaris.cpp (patch 1006): PTQ1_0 mul_mm for large ne11 (prefill) on AMD GCN4 / gfx803 (wave64, no fp16 ALU, no dot, no coopmat).
+// C[N x M] (dst, M contiguous) = Y[N x K] (f32, K contiguous) * W[M x K]^T, W in the IBCH layout (see ggml-vulkan.cpp, ptq1_x4):
+//   IBCH word matrix [ib*7 + ch][M]; one uvec4 = the same word of 4 consecutive rows; word 6 = qh0 | d_lo | qh1 | d_hi (bytes 1 and 2 swapped
+//   relative to the ggml block).  Element order inside a block: k = 16 t + j  <- qs[j]  trit t        (k   0..79)
+//                                                               k = 80 + 8 t + j <- qs[16 + j] trit t  (k  80..119)
+//                                                               k = 120 + 2 t + h <- qh[h]    trit t   (k 120..127)
+//   trit_t(b) = ((b * 3^t mod 256) * 3) >> 8.
+// Tile: BM = 128 rows x BN = 64 tokens x BK = 16, 256 threads = 4 waves, 8x4 outputs per thread, fp32 FMA.
+//   Trits are decoded ONCE per tile straight into LDS as fp32 ((trit - 1) * d, d applied per 128-block); a 16-wide k sub-tile is
+//   exactly one "trit plane" of a block (u = 0..4: qs[0..15]; u = 5, 6: qs[16..23] two planes each; u = 7: qs plane 4 + the 8 qh elements),
+//   so the k order in LDS is the natural one and Y is read contiguously.
+// LDS 12 KB / WG, target <= 84 VGPR, 0 scratch.
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(binding = 1) readonly buffer Y { float y1[]; };
+layout(binding = 2) writeonly buffer D { float d1[]; };
+
+vec4 ldy(uint i4) { const uint i = i4 << 2u; return vec4(y1[i], y1[i + 1u], y1[i + 2u], y1[i + 3u]); }
+
+layout(push_constant) uniform PC {
+    uint M;          // weight rows (= dst ne0), multiple of 4
+    uint N;          // tokens (= dst ne1)
+    uint nb;         // K / 128
+    uint stride_y;   // floats between tokens in Y (multiple of 4)
+    uint stride_d;   // floats between tokens in D (multiple of 4)
+    uint tiles_n;    // ceil(N / BN)
+    uint tiles_m;    // ceil(M / BM)
+    uint order;      // 0: token tile fastest (consecutive WGs share the weight slab), 1: row tile fastest (share the Y tile)
+} pc;
+
+#define BM 128u
+#define BN 64u
+#define BK 16u
+const uint MASK = 0x00FF00FFu;
+
+shared vec4  As[BK * (BM / 4u)];   // [k][row group of 4]
+shared float Bs[BK * BN];          // [k][token]
+
+uint pw3(const uint n) { return n == 0u ? 1u : (n == 1u ? 3u : (n == 2u ? 9u : (n == 3u ? 27u : 81u))); }
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint tile = gl_WorkGroupID.x;
+    const uint tn = pc.order == 0u ? tile % pc.tiles_n : tile / pc.tiles_m;
+    const uint tm = pc.order == 0u ? tile / pc.tiles_n : tile % pc.tiles_m;
+    const uint m0 = tm * BM;
+    const uint n0 = tn * BN;
+    const uint n_rg = pc.M >> 2u;
+
+    // compute mapping: rows {4 mi .. 4 mi + 3} and {64 + 4 mi ..}, tokens {4 ni .. 4 ni + 3}
+    const uint mi = tid & 15u;
+    const uint ni = tid >> 4u;
+    // A decode mapping: 4 rows (one uvec4 lane) x 2 consecutive k
+    const uint rgl = tid & 31u;
+    const uint c8  = tid >> 5u;
+    const uint rg  = (m0 >> 2u) + rgl;
+    const bool aact = rg < n_rg;
+    const uint sh  = (c8 & 1u) * 16u;
+    const uint cell_b = c8 >> 1u;
+    const uint cell_t = 4u + ((c8 & 3u) >> 1u);
+    // B load mapping
+    const uint bnl = tid & 63u;
+    const uint bk4 = tid >> 6u;
+    const uint btok = n0 + bnl;
+    const bool bact = btok < pc.N;
+    const uint bbase = ((btok * pc.stride_y) >> 2u) + bk4;
+    const uint nsub = pc.nb * 8u;
+
+    float acc[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) acc[i] = 0.0;
+
+    vec4 bpre = bact ? ldy(bbase) : vec4(0.0);
+
+    for (uint ib = 0u; ib < pc.nb; ++ib) {
+        uvec4 pB = uvec4(0u), pT = uvec4(0u), pL = uvec4(0u);
+        vec4 dd = vec4(0.0);
+        if (aact) {
+            const uint base = ib * 7u;
+            const uvec4 wB = w4[(base + cell_b) * n_rg + rg];
+            const uvec4 wT = w4[(base + cell_t) * n_rg + rg];
+            const uvec4 wL = w4[(base + 6u) * n_rg + rg];
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const uint xb = (wB[r] >> sh) & 0xFFFFu;
+                pB[r] = (xb & 0xFFu) | ((xb & 0xFF00u) << 8u);
+                const uint xt = (wT[r] >> sh) & 0xFFFFu;
+                pT[r] = (xt & 0xFFu) | ((xt & 0xFF00u) << 8u);
+                pL[r] = wL[r] & MASK;                                    // qh0 (lane 0), qh1 (lane 1)
+                dd[r] = unpackHalf2x16(((wL[r] >> 8u) & 0xFFu) | ((wL[r] >> 16u) & 0xFF00u)).x;
+            }
+        }
+
+        for (uint u = 0u; u < 8u; ++u) {
+            // ---- decode this thread's 2 k x 4 rows of the sub-tile -------------------------------------------------------------
+            uvec4 prs;
+            uint P;
+            if (u < 5u) {
+                prs = pB; P = pw3(u);
+            } else if (u < 7u || c8 < 4u) {
+                prs = pT; P = pw3(2u * (u - 5u) + (c8 >> 2u));
+            } else {
+                prs = pL; P = pw3(c8 - 4u);
+            }
+            vec4 va, vb;
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const uint q = (prs[r] * P) & MASK;
+                const uint t = (q * 3u) >> 8u;                           // lane 0 trit in byte 0, lane 1 trit in byte 2
+                const float d = dd[r];
+                va[r] = fma(float(t & 0xFFu), d, -d);
+                vb[r] = fma(float((t >> 16u) & 0xFFu), d, -d);
+            }
+
+            barrier();                                                    // everyone is done reading the previous tile
+            As[(2u * c8) * (BM / 4u) + rgl]      = va;
+            As[(2u * c8 + 1u) * (BM / 4u) + rgl] = vb;
+            Bs[(bk4 * 4u + 0u) * BN + bnl] = bpre.x;
+            Bs[(bk4 * 4u + 1u) * BN + bnl] = bpre.y;
+            Bs[(bk4 * 4u + 2u) * BN + bnl] = bpre.z;
+            Bs[(bk4 * 4u + 3u) * BN + bnl] = bpre.w;
+            const uint s = ib * 8u + u + 1u;
+            if (s < nsub) {
+                bpre = bact ? ldy(bbase + s * 4u) : vec4(0.0);             // next sub-tile; latency hidden by the FMAs below
+            }
+            barrier();
+
+            // ---- 16 k steps of 8x4 FMAs ---------------------------------------------------------------------------------------
+            [[unroll]] for (uint k = 0u; k < BK; ++k) {
+                const vec4 a0 = As[k * (BM / 4u) + mi];
+                const vec4 a1 = As[k * (BM / 4u) + 16u + mi];
+                const float b0 = Bs[k * BN + ni * 4u + 0u];
+                const float b1 = Bs[k * BN + ni * 4u + 1u];
+                const float b2 = Bs[k * BN + ni * 4u + 2u];
+                const float b3 = Bs[k * BN + ni * 4u + 3u];
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    acc[i * 4u + 0u]        = fma(a0[i], b0, acc[i * 4u + 0u]);
+                    acc[i * 4u + 1u]        = fma(a0[i], b1, acc[i * 4u + 1u]);
+                    acc[i * 4u + 2u]        = fma(a0[i], b2, acc[i * 4u + 2u]);
+                    acc[i * 4u + 3u]        = fma(a0[i], b3, acc[i * 4u + 3u]);
+                    acc[(4u + i) * 4u + 0u] = fma(a1[i], b0, acc[(4u + i) * 4u + 0u]);
+                    acc[(4u + i) * 4u + 1u] = fma(a1[i], b1, acc[(4u + i) * 4u + 1u]);
+                    acc[(4u + i) * 4u + 2u] = fma(a1[i], b2, acc[(4u + i) * 4u + 2u]);
+                    acc[(4u + i) * 4u + 3u] = fma(a1[i], b3, acc[(4u + i) * 4u + 3u]);
+                }
+            }
+        }
+    }
+
+    // ---- store: dst[token][row], row contiguous --------------------------------------------------------------------------------
+    const uint ma = m0 + 4u * mi;
+    const uint mb = ma + 64u;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        const uint nc = n0 + ni * 4u + j;
+        if (nc < pc.N) {
+            if (ma < pc.M) { const uint o = (nc * pc.stride_d + ma) & ~3u; const vec4 v = vec4(acc[0u * 4u + j], acc[1u * 4u + j], acc[2u * 4u + j], acc[3u * 4u + j]); d1[o] = v.x; d1[o + 1u] = v.y; d1[o + 2u] = v.z; d1[o + 3u] = v.w; }
+            if (mb < pc.M) { const uint o = (nc * pc.stride_d + mb) & ~3u; const vec4 v = vec4(acc[4u * 4u + j], acc[5u * 4u + j], acc[6u * 4u + j], acc[7u * 4u + j]); d1[o] = v.x; d1[o + 1u] = v.y; d1[o + 2u] = v.z; d1[o + 3u] = v.w; }
+        }
+    }
+}

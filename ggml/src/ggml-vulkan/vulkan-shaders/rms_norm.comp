@@ -50,7 +50,7 @@ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 shared FLOAT_TYPE sumsh[BLOCK_SIZE];
 
-void rms_norm(uint num_iters) {
+void rms_norm(uint num_iters, const bool a1ok) {
     const uint ncols     = p.ne00;
     const uint nrows     = gl_NumWorkGroups.x;
     const uint nchannels = p.ne02;
@@ -77,6 +77,54 @@ void rms_norm(uint num_iters) {
             uint32_t d_offset = data_i[channel].x*p.nb21 + row*ncols + get_doffset();
 #else
             uint32_t d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
+#endif
+
+#if !RMS_NORM_ROPE_FUSION && !RMS_NORM_SET_ROWS_FUSION && !RMS_NORM_ADD_FUSION
+            // Polaris A1 (patch 1027): branch-free RMS_NORM(+MUL). All data_a / data_b loads are issued before the first wait
+            // (ACO otherwise puts each load in its own s_cbranch_execz block with a vmcnt(0) before the next one).
+            // Gate: host sets bit 30 of param3 (GGML_VK_POLARIS_RMSNORM_A1=1). Bit-exact: same sum order, same tree, same value = scale*x*w.
+            // p.param2 is always 0.0f from the host: it is the opaque zero that pins the weight loads before the reduction
+            // (NIR/ACO would otherwise sink readonly loads past the barriers, down to their first use).
+            if (a1ok && do_multiply && (p.param3 & 0x40000000) != 0 && ncols > 0 && ncols <= p.ne10) {
+                FLOAT_TYPE xr[16];
+                FLOAT_TYPE wr[16];
+                [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                    const FLOAT_TYPE xv = FLOAT_TYPE(data_a[a_offset + min(col, ncols - 1u)]);
+                    xr[idx] = col < ncols ? xv : FLOAT_TYPE(0);
+                }
+                [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                    wr[idx] = FLOAT_TYPE(data_b[b_offset + min(col, ncols - 1u)]);
+                }
+                FLOAT_TYPE asum = FLOAT_TYPE(0.0f);
+                [[unroll]] for (uint idx = 0; idx < num_iters; ++idx) {
+                    asum += xr[idx] * xr[idx];
+                }
+                uint dep = 0u;
+                [[unroll]] for (uint idx = 0; idx < num_iters; ++idx) {
+                    dep |= floatBitsToUint(wr[idx]);
+                }
+                asum = uintBitsToFloat(floatBitsToUint(asum) | (dep & floatBitsToUint(p.param2)));
+
+                sumsh[tid] = asum;
+                barrier();
+                [[unroll]] for (int s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+                    if (tid < s) {
+                        asum += sumsh[tid + s];
+                        sumsh[tid] = asum;
+                    }
+                    barrier();
+                }
+                asum = sumsh[0];
+                const FLOAT_TYPE amean = asum / FLOAT_TYPE(ncols);
+                const FLOAT_TYPE ascale = inversesqrt(amean + FLOAT_TYPE(p.param1));
+                [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                    const FLOAT_TYPE value = ascale * xr[idx] * wr[idx];
+                    if (col < ncols) {
+                        data_d[d_offset + col] = D_TYPE(value);
+                    }
+                }
+                continue;
+            }
 #endif
             FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
 
@@ -161,24 +209,24 @@ void main() {
     // dimensions, to allow loop unrolling
     uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
     if (num_blocks > 32) {
-        rms_norm(num_blocks);
+        rms_norm(num_blocks, false);
     } else if (num_blocks > 16) {
-        rms_norm(32);
+        rms_norm(32, false);
     } else if (num_blocks > 12) {
-        rms_norm(16);
+        rms_norm(16, true);
     } else if (num_blocks > 10) {
-        rms_norm(12);
+        rms_norm(12, true);
     } else if (num_blocks > 8) {
-        rms_norm(10);
+        rms_norm(10, true);
     } else if (num_blocks > 4) {
-        rms_norm(8);
+        rms_norm(8, true);
     } else if (num_blocks == 4) {
-        rms_norm(4);
+        rms_norm(4, true);
     } else if (num_blocks == 3) {
-        rms_norm(3);
+        rms_norm(3, true);
     } else if (num_blocks == 2) {
-        rms_norm(2);
+        rms_norm(2, true);
     } else if (num_blocks == 1) {
-        rms_norm(1);
+        rms_norm(1, true);
     }
 }

@@ -1,0 +1,260 @@
+#version 450
+// Integrated from polaris.cpp src/shaders/ptq1_0_gemv_lut.comp (PART_COLMAJOR=1: partials [col][slice][row] for ptq1_0_x4_reduce.comp).
+// polaris.cpp -- GEMV PTQ1_0 K4: LUT estilo T-MAC na LDS, gfx803 (wave64, RADV/ACO).  Dono: Sonnet.
+// out[c][N] = W[N x K] * y[c][K], c = 0..NUM_COLS-1 (NUM_COLS = 1..4: K+1 posicoes do MTP), pesos lidos 1x.
+// W em PTQ1_0 repackado K2-R4 (src/repack/ptq1_0_x4.h), o MESMO layout do v0 (nada de layout novo).
+// Modelo C++ lane-a-lane: tests/kernel/lut_model.h (emulate_lut) -- manter as duas ordens de operacao iguais.
+//
+// Ideia: cada byte de qs/qh de um bloco tem posicao fixa p (0..25) e 5 (qs) ou 4 (qh) trits. Para cada
+// posicao e COLUNA constroi-se na LDS  lut[p][b] = sum_t (trit_t(b) - 1) * y[elem(p,t)]  para os 256 valores
+// de byte b (indexada pelo byte cru: sem converter para q; trits pela recorrencia do fork m=3v).
+// "(trit-1)" (centrado) e algebricamente  sum trit*y - sum y  => d*(acc - ysum) vira d*s, sem ysum.
+// Depois cada byte de peso = 1 ds_read_b32 + 1 fma, por coluna; o endereco (byte*4) e calculado 1x e reusado
+// nas NUM_COLS colunas (offset imediato da coluna).
+//
+// Mapeamento: WG = 256 lanes.
+//   construcao: lane = valor de byte b; PP*5*NC FMA (y vem de SGPR, escalar) + PP*NC ds_write por passada.
+//   lookup:     lane = 1 grupo de 4 linhas (K2-R4) => R = 1024 linhas por WG, SEM reducao entre lanes.
+//   split-K: WG.x = fatia de `bps` blocos; WG.y = bloco de 1024 linhas. Deterministico (reduce soma em ordem fixa).
+//   Particionado de saida: PART_COLMAJOR=0: part[(slice*NC + col)*n_rows + row] (bench, reduce com n_rows' = NC*n_rows);
+//   PART_COLMAJOR=1: part[(col*n_slices + slice)*n_rows + row] (fork: ptq1_0_x4_reduce.comp, coluna = WorkGroupID.y);
+//   n_slices = gl_NumWorkGroups.x.
+//
+// v2 (fma direto, sem s[][], prefetch): v2 medido com LDS 8-16 KB e 4-7 passadas/bloco REGREDIU (0,415..0,582 ms) frente
+//   ao v1 (0,229..0,306 ms, 1-3 passadas, LDS 26-28 KB): o gargalo e barreira/latencia de LDS, nao VGPR. Por isso o plano
+//   de passadas e PARAMETRIZAVEL (defaults = v1: LUT_BUDGET 28672, LUT_PPMAX 26) e o CMake gera varreduras.
+//   * acc[c][r] = fma(d_r, lut, acc[c][r]) por byte, p = 0..25 em sequencia (sem s[]; modelo C++ identico).
+//   * Modo alinhado (LUT_WQ_FULL=0; PP multiplo de 4 e < 16): cada passada usa NCH=PP/4 chunks de qs, os da proxima passada
+//     (ou da passada 0 do proximo bloco) sao pedidos apos a 1a barreira.
+//   * Modo FULL (LUT_WQ_FULL=1, default se LUT_PPMAX nao e multiplo de 4 ou >= 16): wq[6] residente e chunk recarregado
+//     (bloco seguinte) logo apos o ultimo uso, como no v1; PP qualquer (1..26).
+//   * PP = clamp(LUT_BUDGET / (1024*NC) [f16: 512*NC], .., LUT_PPMAX); LDS = NC*PP*1 KB (f32).
+// Todos os lanes executam TODAS as barreiras (lanes ociosos so mascaram loads/stores; sem return antecipado).
+//
+// Defines: NUM_COLS (1), LUT_F16 (0: f32; 1: 2 posicoes por palavra, packHalf2x16), Y_VIA_LDS (0: y por load uniforme ->
+//   s_buffer_load; 1: y via LDS), LUT_BUDGET (28672 B), LUT_PPMAX (26), LUT_WQ_FULL (auto), PART_COLMAJOR (0).
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef NUM_COLS
+#define NUM_COLS 1
+#endif
+#ifndef LUT_F16
+#define LUT_F16 0
+#endif
+#ifndef Y_VIA_LDS
+#define Y_VIA_LDS 0
+#endif
+#ifndef LUT_BUDGET
+#define LUT_BUDGET 28672
+#endif
+#ifndef LUT_PPMAX
+#define LUT_PPMAX 26
+#endif
+#ifndef PART_COLMAJOR
+#define PART_COLMAJOR 0
+#endif
+
+#define NPOS 26
+#if LUT_F16
+#define PP_RAW (LUT_BUDGET / (512 * NUM_COLS))
+#else
+#define PP_RAW (LUT_BUDGET / (1024 * NUM_COLS))
+#endif
+#ifndef LUT_WQ_FULL
+#if ((LUT_PPMAX % 4) != 0) || (LUT_PPMAX >= 16)
+#define LUT_WQ_FULL 1
+#else
+#define LUT_WQ_FULL 0
+#endif
+#endif
+#if LUT_WQ_FULL
+#define PP_B (PP_RAW < 1 ? 1 : PP_RAW)
+#define PP_CAP (PP_B > LUT_PPMAX ? LUT_PPMAX : PP_B)
+#define PP_CAP2 (PP_CAP > NPOS ? NPOS : PP_CAP)
+#if LUT_F16
+#define PP (PP_CAP2 < 2 ? 2 : (PP_CAP2 / 2) * 2)
+#else
+#define PP PP_CAP2
+#endif
+#else
+#define PP_A ((PP_RAW / 4) * 4)
+#define PP_B (PP_A < 4 ? 4 : PP_A)
+#define PP (PP_B > LUT_PPMAX ? LUT_PPMAX : PP_B)      // multiplo de 4 (chunks inteiros por passada)
+#define NCH (PP / 4)                                  // chunks de qs por passada
+#endif
+#define NPASS ((NPOS + PP - 1) / PP)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer W { uvec4 w[]; };           // K2-R4, chunks de 16 B
+layout(binding = 1) readonly buffer Y { float y[]; };           // y[col*K + k]
+layout(binding = 2) writeonly buffer P { vec4 part4[]; };       // parciais (como float): ver PART_COLMAJOR
+
+layout(push_constant) uniform PC {
+    uint nb;        // K / 128
+    uint n_rows;    // N (multiplo de 4)
+    uint bps;       // blocos por fatia (split-K)
+    uint ibmajor;   // 0: layout rg-major (K2-R4 oficial); 1: [ib][rg] (experimento de coalescencia, so no bench)
+} pc;
+
+#if LUT_F16
+shared uint lut[NUM_COLS * (PP / 2) * 256];
+#define LUT_STORE_PAIR(col, pl, e0, e1) lut[((col) * (PP / 2) + ((pl) >> 1)) * 256u + lane] = packHalf2x16(vec2(e0, e1))
+#define LUT_READ(col, pl, bt) (((pl) & 1) == 0 ? unpackHalf2x16(lut[((col) * (PP / 2) + ((pl) >> 1)) * 256u + (bt)]).x \
+                                               : unpackHalf2x16(lut[((col) * (PP / 2) + ((pl) >> 1)) * 256u + (bt)]).y)
+#else
+shared float lut[NUM_COLS * PP * 256];
+#define LUT_STORE(col, pl, e) lut[((col) * PP + (pl)) * 256u + lane] = (e)
+#define LUT_READ(col, pl, bt) lut[((col) * PP + (pl)) * 256u + (bt)]
+#endif
+#if Y_VIA_LDS
+shared float ys[NUM_COLS * 128];
+#define YV(col, k) ys[(col) * 128 + (k)]
+#else
+#define YV(col, k) y[(col) * ystr + eb + (k)]
+#endif
+
+// elemento (0..127) do trit t do byte da posicao p (constantes apos unroll)
+uint el(const uint p, const uint t) {
+    return p < 16u ? 16u * t + p : (p < 24u ? 80u + 8u * t + (p - 16u) : 120u + 2u * t + (p - 24u));
+}
+
+void sync() { memoryBarrierShared(); barrier(); }
+
+uvec4 ldw(const uint ibk, const uint ch, const uint rg, const uint n_rg) {
+    return pc.ibmajor != 0u ? w[(ibk * n_rg + rg) * 7u + ch] : w[(rg * pc.nb + ibk) * 7u + ch];
+}
+
+void main() {
+    const uint lane  = gl_LocalInvocationID.x;
+    const uint slice = gl_WorkGroupID.x;
+    const uint n_rg  = pc.n_rows >> 2u;
+    const uint rg    = gl_WorkGroupID.y * 256u + lane;
+    const bool act   = rg < n_rg;
+    const uint ystr  = pc.nb * 128u;
+    const uint ib0   = slice * pc.bps;
+    const uint ib1   = min(pc.nb, ib0 + pc.bps);
+
+    // trits (centrados em -1..1) do byte = este lane; so depende do lane, fica em registro
+    float tr[5];
+    {
+        uint v = lane;
+        [[unroll]] for (uint t = 0u; t < 5u; ++t) { const uint m = v * 3u; tr[t] = float(m >> 8u) - 1.0; v = m & 0xFFu; }
+    }
+
+    vec4 acc[NUM_COLS];
+    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) acc[c] = vec4(0.0);
+
+#if LUT_WQ_FULL
+    uvec4 wq[6];
+    [[unroll]] for (uint j = 0u; j < 6u; ++j) {
+        wq[j] = uvec4(0u);
+        if (act && ib0 < ib1) wq[j] = ldw(ib0, j, rg, n_rg);
+    }
+#else
+    uvec4 wq[NCH];   // chunks de qs da passada 0 do primeiro bloco
+    [[unroll]] for (uint j = 0u; j < NCH; ++j) {
+        wq[j] = uvec4(0u);
+        if (act && ib0 < ib1 && j < 6u) wq[j] = ldw(ib0, j, rg, n_rg);
+    }
+#endif
+
+    for (uint ib = ib0; ib < ib1; ++ib) {
+        const uint eb = ib * 128u;
+        const uint ibn = ib + 1u;
+        const bool more = act && ibn < ib1;
+        uvec4 w6 = uvec4(0u);                      // qh (bytes 0 e 2) + d (bytes 1 e 3)
+        if (act) w6 = ldw(ib, 6u, rg, n_rg);
+        float d[4];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) d[r] = 0.0;
+#if Y_VIA_LDS
+        if (lane < 128u) {
+            [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) ys[c * 128u + lane] = y[c * ystr + eb + lane];
+        }
+        sync();
+#endif
+        [[unroll]] for (uint ps = 0u; ps < NPASS; ++ps) {
+            // ---- construcao das LUTs desta passada (todas as colunas) ----
+#if LUT_F16
+            [[unroll]] for (uint pl = 0u; pl < PP; pl += 2u) {
+                const uint p = ps * PP + pl;
+                if (p < NPOS) {
+                    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+                        float e0 = 0.0, e1 = 0.0;
+                        [[unroll]] for (uint t = 0u; t < (p < 24u ? 5u : 4u); ++t) {
+                            e0 = fma(tr[t], YV(c, el(p, t)), e0);
+                            e1 = fma(tr[t], YV(c, el(p + 1u, t)), e1);
+                        }
+                        LUT_STORE_PAIR(c, pl, e0, e1);
+                    }
+                }
+            }
+#else
+            [[unroll]] for (uint pl = 0u; pl < PP; ++pl) {
+                const uint p = ps * PP + pl;
+                if (p < NPOS) {
+                    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+                        float e = 0.0;
+                        [[unroll]] for (uint t = 0u; t < (p < 24u ? 5u : 4u); ++t) e = fma(tr[t], YV(c, el(p, t)), e);
+                        LUT_STORE(c, pl, e);
+                    }
+                }
+            }
+#endif
+            sync();
+            if (ps == 0u) {
+                // d (f16, bytes 1 e 3 do chunk 6) de cada linha: latencia do load de w6 coberta pela construcao
+                [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                    const uint wd  = w6[r];
+                    d[r] = unpackHalf2x16(((wd >> 8u) & 0xFFu) | ((wd >> 16u) & 0xFF00u)).x;
+                }
+            }
+#if !LUT_WQ_FULL
+            // ---- pedido antecipado dos chunks da proxima passada (ou da passada 0 do proximo bloco) ----
+            uvec4 wn[NCH];
+            [[unroll]] for (uint j = 0u; j < NCH; ++j) {
+                wn[j] = uvec4(0u);
+                if (ps + 1u < NPASS) {
+                    const uint ci = (ps + 1u) * NCH + j;
+                    if (act && ci < 6u) wn[j] = ldw(ib, ci, rg, n_rg);
+                } else if (more && j < 6u) {
+                    wn[j] = ldw(ibn, j, rg, n_rg);
+                }
+            }
+#endif
+            // ---- lookups: 1 byte -> endereco 1x, NUM_COLS leituras + fma(d, l, acc) ----
+            [[unroll]] for (uint pl = 0u; pl < PP; ++pl) {
+                const uint p = ps * PP + pl;
+                if (p < NPOS) {
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+#if LUT_WQ_FULL
+                        const uint bt = p < 24u ? bitfieldExtract(wq[p >> 2u][r], int(8u * (p & 3u)), 8)
+#else
+                        const uint bt = p < 24u ? bitfieldExtract(wq[pl >> 2u][r], int(8u * (p & 3u)), 8)
+#endif
+                                                : bitfieldExtract(w6[r], int(16u * (p - 24u)), 8);
+                        [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c)
+                            acc[c][r] = fma(d[r], LUT_READ(c, pl, bt), acc[c][r]);   // ordem p = 0..25, blocos em sequencia
+                    }
+#if LUT_WQ_FULL
+                    // chunk do qs morto apos a ultima posicao (4c+3): repoe com o bloco seguinte
+                    if (p < 24u && (p & 3u) == 3u && more) wq[p >> 2u] = ldw(ibn, p >> 2u, rg, n_rg);
+#endif
+                }
+            }
+#if !LUT_WQ_FULL
+            [[unroll]] for (uint j = 0u; j < NCH; ++j) wq[j] = wn[j];
+#endif
+            sync();   // todos terminaram de ler antes da proxima construcao sobrescrever a LDS
+        }
+    }
+
+    if (act) {
+        [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c)
+#if PART_COLMAJOR
+            part4[(c * gl_NumWorkGroups.x + slice) * n_rg + rg] = acc[c];
+#else
+            part4[(slice * NUM_COLS + c) * n_rg + rg] = acc[c];
+#endif
+    }
+}

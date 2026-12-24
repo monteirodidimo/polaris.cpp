@@ -1,0 +1,173 @@
+#version 450
+// polaris.cpp (patch 1064, docs/arch/prefill-ternary-lut.md S4 + S7): PTQ1_0 prefill GEMM "P1-L", the ternary LUT core, for AMD GCN4 / gfx803 (wave64).
+// Same activation prep (ptq1_0_pf_yq.comp), same epilogue (pf8_flush) and the same exact integers as the P1-S (ptq1_0_pf_s8.comp) -> BIT-IDENTICAL output by construction.
+// lane = weight row (RL = 1), the 16 tokens (NP = 8 pairs) of the WG are uniform, table entries are int16x2 packed LINEARLY: Y = y0 + 65536 * y1 (mod 2^32), y in [-127,127].
+// Each raw PTQ1_0 byte (5 trits, n = sum t_i 3^(4-i), q = ceil(256 n / 243)) is split into hi = n / 9 (3 trits, table of 27) and lo = n % 9 (2 trits, table of 9); a qh byte
+// (4 trits, pack5(3 n4)) into hi = 3 t0 + t1 and lo = 3 t2 + t3 (two tables of 9). Entries: T27[9 a + 3 b + c] = (a-1) Y_k0 + (b-1) Y_k1 + (c-1) Y_k2, k_i = position of trit i.
+// Per byte, lane and pair: 2 LDS reads + 2 adds = 5 MACs (4 for qh); no trit decoding, no multiplies. Tables are shared by the 512 rows of the WG (BM = 512), built per stage
+// (12 bytes, then 12 + the 2 qh bytes) into the other half of a double buffer, 1 barrier per stage. LDS: 2 x 14 positions x 8 pairs x 36 words = 32256 B.
+// Per 128-k block the sum is exact in int32 (|F| <= 16256 < 2^15); acc is flushed through pf8_flush after each block. Opt-in: GGML_VK_POLARIS_PF_INT8=lut.
+// patch 1069 (P1-L16, docs/arch/prefill-p1l-quality.md S5.2): -DL16=1 reads int16x2 activations (the prep writes q0 + 65536 q1 mod 2^32 with sum|q| <= 32767 per flush unit, scale by the L1 norm);
+// the integer arithmetic of the hot loop is unchanged, only the flush unit changes: -DFLUSHU=1 one flush per 128-block (F1), -DFLUSHU=2 one more after stage 0 (bytes 0..11, 60 elements; F2).
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_GOOGLE_include_directive : enable
+#include "ptq1_0_pf_s8.glsl"
+
+#define NWAVE 8
+#define NP 8u
+#define TE 36u                                   // words per (position, pair): 27 (T27 / qh hi table) + 9 (T9 / qh lo table at +27)
+#define STAGE_POS 14u
+#define STAGE_WORDS (STAGE_POS * NP * TE)
+#define BM 512u
+
+layout(local_size_x = NWAVE * 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly restrict buffer W  { uint w1[]; };    // IBCH; with lane = row: w1[(ib * 7 + word) * M + row] (M = 4 n_rg)
+layout(binding = 1) readonly restrict buffer YQ { uint yq[]; };    // [pg][K][NP]
+layout(binding = 2) readonly restrict buffer YS { float ys[]; };   // [pg][nb][16]
+layout(binding = 3) readonly restrict buffer YC { uint yc[]; };    // unused here (the P1-S uses it to undo its +1 / +128 shifts; the L16 prep stores debug flags)
+layout(binding = 4) writeonly restrict buffer D { float d1[]; };   // [token][stride_d]
+
+layout(push_constant) uniform PC {
+    uint M;          // weight rows (= dst ne0), multiple of 4
+    uint N;          // tokens (= dst ne1)
+    uint nb;         // K / 128
+    uint stride_d;   // floats between tokens in D
+    uint tiles_n;    // ceil(N / 16)
+    uint tiles_m;    // ceil(M / 512)
+    uint order;      // 0: token tile fastest, 1: row tile fastest, G >= 2 (patch 1132): groups of G row tiles (row tile fastest inside a group, then the token tiles)
+    uint ng;         // groups of 16 tokens prepared, host bookkeeping
+} pc;
+
+shared uint T[2u * STAGE_WORDS];
+
+#ifndef L16
+#define L16 0
+#endif
+#ifndef FLUSHU
+#define FLUSHU 1
+#endif
+#if L16
+// L16: the prep already wrote the linear pair q0 + 65536 q1 (mod 2^32), q in int16, sum|q| <= 32767 per flush unit
+uint ypair(const uint yb, const uint k) { return yq[yb + k * NP]; }
+#else
+// signed int16x2 pair at k, linear packing: (y'0 - 128) + 65536 (y'1 - 128) mod 2^32
+uint ypair(const uint yb, const uint k) { return (yq[yb + k * NP] & PF8_MASK) - 0x00800080u; }
+#endif
+
+// Builds the tables of one stage into buffer `buf`. Task = (position q, pair p, part): qs bytes: parts 0..2 = the t0 = 0..2 slices of T27, part 3 = T9;
+// qh bytes (stage 1, q = 12, 13): part 0 = hi table, part 1 = lo table (at +27), parts 2, 3 idle.
+// k of trit i: qs byte j < 16: 16 i + j; j >= 16: 80 + 8 i + (j - 16); qh byte h: 120 + 2 i + h.
+void build_stage(const uint buf, const uint ybase, const uint stg, const uint tid) {
+    const uint npos = stg == 0u ? 12u : 14u;
+    if (tid < npos * NP * 4u) {
+        const uint part = tid & 3u, p = (tid >> 2u) & 7u, q = tid >> 5u;
+        const bool isqh = stg == 1u && q >= 12u;
+        uint kb, ks, i1, dst;
+        bool act = true;
+        if (isqh) { kb = 120u + (q - 12u); ks = 2u; i1 = 2u * part; dst = part == 0u ? 0u : 27u; act = part < 2u; }
+        else {
+            const uint j = stg * 12u + q;
+            kb = j < 16u ? j : 80u + (j - 16u); ks = j < 16u ? 16u : 8u;
+            i1 = part < 3u ? 1u : 3u; dst = part < 3u ? part * 9u : 27u;
+        }
+        if (act) {
+            const uint yb = ybase + p;
+            const uint Y1 = ypair(yb, kb + i1 * ks), Y2 = ypair(yb, kb + (i1 + 1u) * ks);
+            uint A = 0u;
+            if (!isqh && part < 3u) { const uint Y0 = ypair(yb, kb); A = part * Y0 - Y0; }   // (t0 - 1) * Y0
+            uint v = A - Y1 - Y2;                                                              // t1 = t2 = 0
+            const uint base = buf * STAGE_WORDS + (q * NP + p) * TE + dst;
+            [[unroll]] for (uint t1 = 0u; t1 < 3u; ++t1) {
+                uint w = v;
+                [[unroll]] for (uint t2 = 0u; t2 < 3u; ++t2) { T[base + t1 * 3u + t2] = w; w += Y2; }
+                v += Y1;
+            }
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 63u;
+    const uint wv = subgroupBroadcastFirst(tid >> 6u);
+    const uint tile = gl_WorkGroupID.x;
+    uint tn, tm;                                                                // tn = pg: group of 16 tokens
+    if (pc.order >= 2u) {
+        const uint G = pc.order, per = G * pc.tiles_n, gi = tile / per, r = tile % per, m0 = gi * G, gs = min(G, pc.tiles_m - m0);
+        tm = m0 + r % gs;
+        tn = r / gs;
+    } else {
+        tn = pc.order == 0u ? tile % pc.tiles_n : tile / pc.tiles_m;
+        tm = pc.order == 0u ? tile / pc.tiles_n : tile % pc.tiles_m;
+    }
+    const uint K = pc.nb * 128u;
+    const uint row = tm * BM + wv * 64u + lane;
+    const bool aact = row < pc.M;
+
+    uint acc[NP];
+    float accf[2u * NP];
+    [[unroll]] for (uint p = 0u; p < NP; ++p) { acc[p] = 0u; accf[2u * p] = 0.0; accf[2u * p + 1u] = 0.0; }
+
+    // raw weight words of the current block (6 qs words + word 6), loaded one block ahead
+    uint wq[6], zq = 0u;
+    [[unroll]] for (uint w = 0u; w < 6u; ++w) wq[w] = aact ? w1[w * pc.M + row] : 0u;
+    if (aact) zq = w1[6u * pc.M + row];
+
+    build_stage(0u, (tn * K) * NP, 0u, tid);
+    barrier();
+
+    for (uint ib = 0u; ib < pc.nb; ++ib) {
+        const uint cz = zq;
+        uint cw[6];
+        [[unroll]] for (uint w = 0u; w < 6u; ++w) cw[w] = wq[w];
+        if (aact && ib + 1u < pc.nb) {
+            const uint b = (ib + 1u) * 7u;
+            [[unroll]] for (uint w = 0u; w < 6u; ++w) wq[w] = w1[(b + w) * pc.M + row];
+            zq = w1[(b + 6u) * pc.M + row];
+        }
+        const float dr = unpackHalf2x16(((cz >> 8u) & 0xFFu) | ((cz >> 16u) & 0xFF00u)).x;
+        const uint sbase = (tn * pc.nb + ib) * (2u * NP);
+#define FLUSH_ALL() [[unroll]] for (uint p = 0u; p < NP; ++p) { pf8_flush(acc[p], dr, ys[sbase + 2u * p], ys[sbase + 2u * p + 1u], accf[2u * p], accf[2u * p + 1u]); acc[p] = 0u; }
+        [[unroll]] for (uint st = 0u; st < 2u; ++st) {
+            if (st == 0u) build_stage(1u, (tn * K + ib * 128u) * NP, 1u, tid);              // block ib, stage 1 -> buffer 1
+            else if (ib + 1u < pc.nb) build_stage(0u, (tn * K + (ib + 1u) * 128u) * NP, 0u, tid);   // block ib + 1, stage 0 -> buffer 0
+            const uint tb = st * STAGE_WORDS;
+            [[unroll]] for (uint wi = 0u; wi < 3u; ++wi) {                                   // one weight word = 4 positions; SWAR: 2 bytes per mul24
+                const uint x = cw[st * 3u + wi];
+                const uint e = x & PF8_MASK, o = (x >> 8u) & PF8_MASK;                       // bytes 0,2 and 1,3
+                const uint me = e * 27u, mo = o * 27u;                                       // fields <= 6885
+                const uint re = (me & PF8_MASK) * 9u, ro = (mo & PF8_MASK) * 9u;             // fields <= 2295
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    const uint mm = (b & 1u) == 0u ? me : mo, rr = (b & 1u) == 0u ? re : ro;
+                    const uint sh = b < 2u ? 8u : 24u;
+                    const uint hi = (mm >> sh) & 0xFFu, lo = (rr >> sh) & 0xFFu;             // n / 9 and n % 9
+                    const uint pb = tb + (wi * 4u + b) * NP * TE;
+                    [[unroll]] for (uint p = 0u; p < NP; ++p) acc[p] += T[pb + p * TE + hi] + T[pb + p * TE + 27u + lo];
+                }
+            }
+#if FLUSHU == 2
+            if (st == 0u) { FLUSH_ALL() }                                                     // end of unit 0 = bytes 0..11 (60 elements)
+#endif
+            if (st == 1u) {                                                                   // the two qh bytes (positions 12, 13), hi / lo from (z & MASK) * 9
+                const uint m9 = (cz & PF8_MASK) * 9u, r9 = (m9 & PF8_MASK) * 9u;
+                [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                    const uint sh = h == 0u ? 8u : 24u;
+                    const uint hi = (m9 >> sh) & 0xFFu, lo = (r9 >> sh) & 0xFFu;
+                    const uint pb = tb + (12u + h) * NP * TE;
+                    [[unroll]] for (uint p = 0u; p < NP; ++p) acc[p] += T[pb + p * TE + hi] + T[pb + p * TE + 27u + lo];
+                }
+            }
+            barrier();
+        }
+        // per-block (last unit) flush (the P1-S window epilogue, same function)
+        FLUSH_ALL()
+    }
+
+    [[unroll]] for (uint j = 0u; j < 2u * NP; ++j) {
+        const uint tok = tn * (2u * NP) + j;
+        if (aact && tok < pc.N) d1[tok * pc.stride_d + row] = accf[j];
+    }
+}

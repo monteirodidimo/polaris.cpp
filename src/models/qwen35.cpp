@@ -167,8 +167,12 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         if (is_gpu && strcmp(reg_name, "MTL") != 0) {
             gdn_state_rows_dev_ok = false;
         }
+        // Polaris F-4 (patch 1036, GGML_VK_POLARIS_GDNRAW=1): the Vulkan backend computes the gates inside the GDN shader (S_V = 128 / KDA = 0 only; the backend declines
+        // the raw form otherwise and the op would fall back to the CPU)
+        static const bool vk_raw_gates = []() { const char * e = getenv("GGML_VK_POLARIS_GDNRAW"); return e != nullptr && atoi(e) != 0; }();
+        const bool vk_raw_ok = vk_raw_gates && strcmp(reg_name, "Vulkan") == 0 && hparams.ssm_dt_rank > 0 && hparams.ssm_d_inner / hparams.ssm_dt_rank == 128;
         if (strcmp(reg_name, "MTL") != 0 && strcmp(reg_name, "CUDA") != 0 &&
-            strcmp(reg_name, "ROCm") != 0 && strcmp(reg_name, "MUSA") != 0 && strcmp(reg_name, "CPU") != 0) {
+            strcmp(reg_name, "ROCm") != 0 && strcmp(reg_name, "MUSA") != 0 && strcmp(reg_name, "CPU") != 0 && !vk_raw_ok) {
             gdn_raw_gates_dev_ok = false;
         }
     }

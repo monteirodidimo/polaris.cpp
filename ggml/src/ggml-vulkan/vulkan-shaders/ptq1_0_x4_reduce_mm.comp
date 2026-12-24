@@ -1,0 +1,40 @@
+#version 450
+// F1: split-K reduction for the multi-matrix GEMV (ptq1_0_x4_gemv_lut32.comp, POLARIS_MM) in ONE dispatch: 1D grid over the members' 64-row blocks, y = column.
+// Same per-row sum as ptq1_0_x4_reduce.comp (s = 0; s += part[i] in slice order), so each member is bit-identical to the single-matrix path.
+// flags & 1 (GLU): members 0 (gate) and 1 (up) have the same n_rows; out0[o] = sg / (1.0f + exp(-sg)) * su, the exact expression of swiglu.comp.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer P  { float part[]; };
+layout(binding = 1) writeonly buffer O0 { float out0[]; };
+layout(binding = 2) writeonly buffer O1 { float out1[]; };
+layout(binding = 3) writeonly buffer O2 { float out2[]; };
+layout(push_constant) uniform PC {
+    uint n_mem;
+    uint flags;
+    uint pad0, pad1;
+    uvec4 mem[3];   // {n_rows, n_slices, wg_base (64-row blocks), p_off (floats)}
+} pc;
+#define PG_GLU 1u
+float rsum(const uvec4 ms, const uint col, const uint row) {
+    float s = 0.0;
+    for (uint i = 0u; i < ms.y; ++i) s += part[ms.w + (col * ms.y + i) * ms.x + row];
+    return s;
+}
+void main() {
+    const uint L = gl_WorkGroupID.x;
+    uint m = 0u;
+    if (pc.n_mem > 1u && L >= pc.mem[1].z) m = 1u;
+    if (pc.n_mem > 2u && L >= pc.mem[2].z) m = 2u;
+    const uvec4 ms = pc.mem[m];
+    const uint row = (L - ms.z) * 64u + gl_LocalInvocationID.x;
+    if (row >= ms.x) return;
+    const uint col = gl_WorkGroupID.y;
+    const uint o = col * ms.x + row;
+    if ((pc.flags & PG_GLU) != 0u) {
+        const float sg = rsum(pc.mem[0], col, row);
+        const float su = rsum(pc.mem[1], col, row);
+        out0[o] = sg / (1.0f + exp(-sg)) * su;
+        return;
+    }
+    const float s = rsum(ms, col, row);
+    if (m == 0u) out0[o] = s; else if (m == 1u) out1[o] = s; else out2[o] = s;
+}

@@ -46,7 +46,11 @@ layout (push_constant) uniform parameter {
     uint32_t nek2;
     uint32_t nek3;
     uint32_t nev2;
+#ifdef FA_TAIL
+    uint32_t cnt_base;   // Polaris 1059: the nev3 slot (the tail variant needs nev3 == 1) carries the first counter index; the push block is full at 128 B
+#else
     uint32_t nev3;
+#endif
     uint32_t nem1;
     uint32_t nem2;
     uint32_t nem3;
@@ -79,8 +83,13 @@ layout (push_constant) uniform parameter {
 
 layout (binding = 4) readonly buffer S {float data_s[];};
 
+#ifdef FA_TAIL
+layout (binding = 5) coherent buffer O {D_TYPE data_o[];};
+layout (binding = 5) coherent buffer OV4 {D_TYPEV4 data_ov4[];};
+#else
 layout (binding = 5) writeonly buffer O {D_TYPE data_o[];};
 layout (binding = 5) writeonly buffer OV4 {D_TYPEV4 data_ov4[];};
+#endif
 
 layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
 
@@ -191,7 +200,11 @@ void init_indices()
     rk3 = p.neq3/p.nek3;
 
     rv2 = p.neq2/p.nev2;
+#ifdef FA_TAIL
+    rv3 = p.neq3;
+#else
     rv3 = p.neq3/p.nev3;
+#endif
 
     // k indices
     ik3 = iq3 / rk3;

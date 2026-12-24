@@ -1,0 +1,77 @@
+#version 450
+// Integrated from polaris.cpp src/shaders/ptq1_0_ibch_tperm.comp (patch 0004).
+// polaris.cpp -- permutacao FORA DE LUGAR de um tensor PTQ1_0 entre o layout ggml e o layout IBCH ([ib][ch][rg], src/repack/ptq1_0_x4.h).
+// Dono: Sonnet. Modelo C++ exato: tests/kernel/test_ibch_perm_model.cpp.
+//
+// IBCH e uma TRANSPOSTA de matriz de palavras de 32 bits (N = linhas, m = nb*7 palavras por linha):
+//   dir 0 (ggml -> ibch): src [N][m] (linha-major), dst [m][N];  dst[C*N + linha] = src[linha*m + C]
+//   dir 1 (ibch -> ggml): src [m][N], dst [N][m]
+// com a troca dos bytes 1 e 2 nas palavras C % 7 == 6 (ggml: qh0|qh1|dlo|dhi, x4/ibch: qh0|dlo|qh1|dhi; involucao).
+// src e dst NAO podem se sobrepor (a permutacao nao e feita por banda: o host usa um buffer de scratch e copia de volta).
+// Transposta em ladrilhos 32x32 na LDS (padding 33): leituras e escritas coalescidas em segmentos de 128 B.
+// 256 threads/WG; laco grid-stride sobre os ladrilhos (o host despacha no maximo 16384 WGs, qualquer tamanho de tensor).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer WI { uint wi[]; };
+layout(binding = 1) writeonly buffer WO { uint wo[]; };
+layout(push_constant) uniform PC { uint n_rows; uint m; uint dir; } pc;
+shared uint tile[32 * 33];
+uint swap12(const uint v) {
+    return (v & 0xFF0000FFu) | ((v >> 8u) & 0x0000FF00u) | ((v << 8u) & 0x00FF0000u);
+}
+// patch 1062 (GGML_VK_POLARIS_HOIST=1, spec constant): strength-reduced addressing. (r0 + ly + 8i) * SC = (r0 + ly) * SC + i * (8 * SC) (mod 2^32, identical to the product), the
+// row/column bases are computed once per tile instead of one v_mul_lo_u32 per element, and `cell % 7` of dir 0 (cell = c = c0 + lx) does not depend on i. Same words, same order of stores.
+layout (constant_id = 0) const bool hoist = false;
+void main() {
+    const uint SR  = pc.dir == 0u ? pc.n_rows : pc.m;   // linhas da matriz de origem
+    const uint SC  = pc.dir == 0u ? pc.m : pc.n_rows;   // colunas da matriz de origem
+    const uint ntc = (SC + 31u) >> 5u;
+    const uint nt  = ((SR + 31u) >> 5u) * ntc;
+    const uint t = gl_LocalInvocationID.x, lx = t & 31u, ly = t >> 5u;
+    for (uint tid = gl_WorkGroupID.x; tid < nt; tid += gl_NumWorkGroups.x) {
+        const uint r0 = (tid / ntc) << 5u, c0 = (tid % ntc) << 5u;
+        if (hoist) {
+            {
+                const uint c = c0 + lx;
+                const bool sw0 = pc.dir == 0u && (c % 7u == 6u);   // dir 0: cell = c, independent of i
+                uint rowoff = (r0 + ly) * SC + c;                  // (r0 + ly + 8i) * SC + c, advanced by 8 * SC per i
+                const uint step = 8u * SC;
+                for (uint i = 0u; i < 4u; ++i, rowoff += step) {
+                    const uint rr = ly + 8u * i, r = r0 + rr;
+                    if (r < SR && c < SC) {
+                        uint v = wi[rowoff];
+                        const bool sw = pc.dir == 0u ? sw0 : (r % 7u == 6u);
+                        if (sw) v = swap12(v);
+                        tile[rr * 33u + lx] = v;
+                    }
+                }
+            }
+            barrier();
+            {
+                const uint r = r0 + lx;
+                uint outoff = (c0 + ly) * SR + r;                  // (c0 + ly + 8i) * SR + r, advanced by 8 * SR per i
+                const uint step = 8u * SR;
+                for (uint i = 0u; i < 4u; ++i, outoff += step) {
+                    const uint cc = ly + 8u * i, c = c0 + cc;
+                    if (r < SR && c < SC) wo[outoff] = tile[lx * 33u + cc];
+                }
+            }
+            barrier();
+            continue;
+        }
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint rr = ly + 8u * i, r = r0 + rr, c = c0 + lx;
+            if (r < SR && c < SC) {
+                uint v = wi[r * SC + c];
+                const uint cell = pc.dir == 0u ? c : r;   // indice (ib*7 + ch) da palavra
+                if (cell % 7u == 6u) v = swap12(v);
+                tile[rr * 33u + lx] = v;
+            }
+        }
+        barrier();
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint cc = ly + 8u * i, r = r0 + lx, c = c0 + cc;
+            if (r < SR && c < SC) wo[c * SR + r] = tile[lx * 33u + cc];
+        }
+        barrier();
+    }
+}

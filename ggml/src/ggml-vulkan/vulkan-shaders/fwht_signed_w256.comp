@@ -1,0 +1,99 @@
+#version 450
+
+// Polaris R2: FWHT-1024 with the sign multiply folded into the load, one 256-lane workgroup per row.
+// Bit-exact against fwht.comp (FWHT_SIGNED): same input (x*s)*scale, same 0..9 stage order,
+// lo = a + b, hi = a - b. Element p = 4*t + i lives in lane t, register i.
+//   stages 0..1 (h = 1, 2)     : in registers
+//   stages 2..7 (h = 4..128)   : subgroupShuffleXor inside the wave64
+//   stages 8..9 (h = 256, 512) : one LDS exchange between the four waves
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_rows;
+    uint src_offset;
+    uint signs_offset;
+    uint signs_ne;
+    uint dst_offset;
+    float scale;
+};
+
+layout(binding = 0, std430) readonly buffer A { float data_a[]; };
+layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 2, std430) readonly buffer S { float data_s[]; };
+
+shared float sh[1024];
+
+float load_in(uint row_offset, uint so, uint p) {
+    // no contraction: keeps (x*s)*scale rounded exactly as in fwht.comp
+    precise float v = data_a[src_offset + row_offset + p] * data_s[signs_offset + so + p] * scale;
+    return v;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;   // == t & 63 (subgroup size 64 is required by the host)
+
+    for (uint row = gl_WorkGroupID.x; row < n_rows; row += gl_NumWorkGroups.x) {
+        const uint ro = row * 1024u;
+        const uint so = ro % signs_ne;
+
+        float r0 = load_in(ro, so, 4u * t + 0u);
+        float r1 = load_in(ro, so, 4u * t + 1u);
+        float r2 = load_in(ro, so, 4u * t + 2u);
+        float r3 = load_in(ro, so, 4u * t + 3u);
+
+        // h = 1
+        { const float a0 = r0, a1 = r1, a2 = r2, a3 = r3;
+          r0 = a0 + a1; r1 = a0 - a1; r2 = a2 + a3; r3 = a2 - a3; }
+        // h = 2
+        { const float a0 = r0, a1 = r1, a2 = r2, a3 = r3;
+          r0 = a0 + a2; r2 = a0 - a2; r1 = a1 + a3; r3 = a1 - a3; }
+
+        // h = 4 .. 128
+        [[unroll]]
+        for (uint h = 1u; h < 64u; h <<= 1) {
+            const bool lo = (lane & h) == 0u;
+            const float o0 = subgroupShuffleXor(r0, h);
+            const float o1 = subgroupShuffleXor(r1, h);
+            const float o2 = subgroupShuffleXor(r2, h);
+            const float o3 = subgroupShuffleXor(r3, h);
+            r0 = lo ? r0 + o0 : o0 - r0;
+            r1 = lo ? r1 + o1 : o1 - r1;
+            r2 = lo ? r2 + o2 : o2 - r2;
+            r3 = lo ? r3 + o3 : o3 - r3;
+        }
+
+        // h = 256, 512: t bit 6 is p bit 8, t bit 7 is p bit 9
+        sh[0u * 256u + t] = r0;
+        sh[1u * 256u + t] = r1;
+        sh[2u * 256u + t] = r2;
+        sh[3u * 256u + t] = r3;
+        barrier();
+
+        const bool b8 = (t & 64u) != 0u;
+        const bool b9 = (t & 128u) != 0u;
+        float res[4];
+        [[unroll]]
+        for (uint i = 0u; i < 4u; ++i) {
+            const float a = sh[i * 256u + t];
+            const float b = sh[i * 256u + (t ^ 64u)];
+            const float c = sh[i * 256u + (t ^ 128u)];
+            const float d = sh[i * 256u + (t ^ 192u)];
+            const float u = b8 ? b - a : a + b;
+            const float w = b8 ? d - c : c + d;
+            res[i] = b9 ? w - u : u + w;
+        }
+        barrier();
+
+        [[unroll]]
+        for (uint i = 0u; i < 4u; ++i) {
+            data_d[dst_offset + ro + 4u * t + i] = res[i];
+        }
+    }
+}

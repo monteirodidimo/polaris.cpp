@@ -1,0 +1,163 @@
+#version 450
+// polaris.cpp (patch 1044, docs/arch/prefill-p1-gemm.md S4.2/S4.3): activation prep for the int8 PTQ1_0 prefill GEMMs (P1-S ptq1_0_pf_s8 and P1-L ptq1_0_pf_l8).
+// Y fp32 [token][stride_y] -> per (token, 128-k block) symmetric int8 (scale amax/127, q = roundEven(y * 127/amax) in [-127,127]), stored as y' = q + 128 in [1,255]
+// and paired two tokens per 32-bit word (y'(2p) | y'(2p+1) << 16):
+//   yq[(pg * K + k) * 8 + p]        pair p (tokens 16 pg + 2p, 16 pg + 2p + 1) at k       (pg = group of 16 tokens)
+//   ys[(pg * nb + ib) * 16 + j]     scale of token 16 pg + j, block ib
+//   yc[(pg * nb + ib) * 8 + p]      16384 * 65537 - (sum y'(2p) + (sum y'(2p+1) << 16)) over the block (the SWAR accumulator init of the P1-S)
+// Tokens >= N are zero (y' = 128, scale 0). One WG per (pg, ib): 256 threads = 16 tokens x 16 lanes of 8 k.
+//
+// patch 1069 (P1-L16, docs/arch/prefill-p1l-quality.md S5.1), -DL16=1 -DFLUSHU=1|2: int16 activations scaled by the L1 norm of each flush unit instead of the max.
+//   delta = max_u L1_u / (32767 - n_u/2 - 16), q = int(roundEven(y / delta)) => sum_u |q| <= 32767 => |sum_u w q| <= 32767 for ANY ternary w (the P1-L exactness argument, 16-bit fields).
+//   F1: one unit (128 elements). F2: unit 0 = PTQ1_0 bytes 0..11 (60 elements), unit 1 = bytes 12..25 (68 elements); byte(k) = k < 80 ? k & 15 : (k < 120 ? 16 + ((k - 80) & 7) : 24 + ((k - 120) & 1)).
+//   Integer post-check: a unit with sum|q| > 32767 (never expected) redoes the token block with delta * 2; yc[(pg * nb + ib) * 8 + t] bit b = "token 8 b + t was redone" (debug, always written).
+//   yq = uint(q0) + (uint(q1) << 16) (linear pair, mod 2^32), ys = delta, yc = flags; non-finite or degenerate blocks get q = 0 and ys = 0.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#ifndef L16
+#define L16 0
+#endif
+#if L16
+#include "ptq1_0_l16.glsl"   // pf16_unit / PF16_DIV* / pf16_l1_lane / pf16_delta / pf16_q: shared with the V16 GEMV (patch 1074)
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly restrict buffer Y  { vec4 y4[]; };
+layout(binding = 1) writeonly restrict buffer YQ { uint yq[]; };
+layout(binding = 2) writeonly restrict buffer YS { float ys[]; };
+#if !L16
+layout(binding = 3) writeonly restrict buffer YC { uint yc[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint N;          // tokens
+    uint nb;         // K / 128
+    uint stride_y;   // floats between tokens in Y (multiple of 4)
+    uint ng;         // groups of 16 tokens written (>= ceil(N / 16)); only used by the host for sizing
+} pc;
+
+#if L16
+layout(binding = 3) writeonly restrict buffer YC16 { uint yc16[]; };   // the same binding as yc: debug flags (see above)
+shared float red_a[256];
+shared float red_b[256];
+shared int   red_i[256];
+shared int   red_j[256];
+shared int   sy[16u * 129u];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint pg = gl_WorkGroupID.x / pc.nb, ib = gl_WorkGroupID.x % pc.nb;
+    const uint j = tid >> 4u, sub = tid & 15u;
+    const uint tok = pg * 16u + j;
+    const uint K = pc.nb * 128u;
+
+    float v[8];
+    if (tok < pc.N) {
+        const uint b4 = (tok * pc.stride_y + ib * 128u + sub * 8u) >> 2u;
+        const vec4 a = y4[b4], b = y4[b4 + 1u];
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    } else {
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) v[i] = 0.0;
+    }
+    // L1 per unit: 8 elements per lane in k order, then the 8/4/2/1 tree (pf16_l1_lane, ptq1_0_l16.glsl)
+    float l0, l1;
+    pf16_l1_lane(v, sub, l0, l1);
+    red_a[tid] = l0;
+    red_b[tid] = l1;
+    barrier();
+    for (uint st = 8u; st > 0u; st >>= 1u) {
+        if (sub < st) { red_a[tid] += red_a[tid + st]; red_b[tid] += red_b[tid + st]; }
+        barrier();
+    }
+    const float L0 = red_a[j * 16u], L1 = red_b[j * 16u];
+    float delta, inv; bool ok;
+    pf16_delta(L0, L1, delta, inv, ok);
+    int q[8];
+    int s0 = 0, s1 = 0;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        q[i] = pf16_q(v[i], ok, inv);
+        if (pf16_unit(sub * 8u + i) == 0u) s0 += abs(q[i]); else s1 += abs(q[i]);
+    }
+    red_i[tid] = s0;
+    red_j[tid] = s1;
+    barrier();
+    for (uint st = 8u; st > 0u; st >>= 1u) {
+        if (sub < st) { red_i[tid] += red_i[tid + st]; red_j[tid] += red_j[tid + st]; }
+        barrier();
+    }
+    const bool redo = red_i[j * 16u] > 32767 || red_j[j * 16u] > 32767;   // never expected (the L1 bound is provable); the guarantee becomes 2x
+    if (redo) {
+        delta *= 2.0;
+        inv *= 0.5;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) q[i] = pf16_q(v[i], ok, inv);
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) sy[j * 129u + sub * 8u + i] = q[i];
+    barrier();
+    const uint p = tid & 7u, kk = tid >> 3u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint k = kk + 32u * i;
+        yq[(pg * K + ib * 128u + k) * 8u + p] = uint(sy[(2u * p) * 129u + k]) + (uint(sy[(2u * p + 1u) * 129u + k]) << 16u);
+    }
+    if (sub == 0u) ys[(pg * pc.nb + ib) * 16u + j] = delta;
+    if (tid < 8u) {
+        const uint r0 = (red_i[tid * 16u] > 32767 || red_j[tid * 16u] > 32767) ? 1u : 0u;
+        const uint r1 = (red_i[(tid + 8u) * 16u] > 32767 || red_j[(tid + 8u) * 16u] > 32767) ? 2u : 0u;
+        yc16[(pg * pc.nb + ib) * 8u + tid] = r0 | r1;
+    }
+}
+#else
+shared float red_m[256];
+shared uint  red_s[256];
+shared uint  sy[16u * 129u];   // y' per (token, k); 129-word rows against LDS bank conflicts of the pairing pass
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint pg = gl_WorkGroupID.x / pc.nb, ib = gl_WorkGroupID.x % pc.nb;
+    const uint j = tid >> 4u, sub = tid & 15u;
+    const uint tok = pg * 16u + j;
+    const uint K = pc.nb * 128u;
+
+    float v[8];
+    if (tok < pc.N) {
+        const uint b4 = (tok * pc.stride_y + ib * 128u + sub * 8u) >> 2u;
+        const vec4 a = y4[b4], b = y4[b4 + 1u];
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    } else {
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) v[i] = 0.0;
+    }
+    float am = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) am = max(am, abs(v[i]));
+    red_m[tid] = am;
+    barrier();
+    for (uint st = 8u; st > 0u; st >>= 1u) {
+        if (sub < st) red_m[tid] = max(red_m[tid], red_m[tid + st]);
+        barrier();
+    }
+    const float amax = red_m[j * 16u];
+    const float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+    uint s = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const int q = clamp(int(roundEven(v[i] * inv)), -127, 127);
+        const uint u = uint(q + 128);
+        sy[j * 129u + sub * 8u + i] = u;
+        s += u;
+    }
+    red_s[tid] = s;
+    barrier();
+    for (uint st = 8u; st > 0u; st >>= 1u) {
+        if (sub < st) red_s[tid] += red_s[tid + st];
+        barrier();
+    }
+    // sy complete (the barriers above), red_s[16 j] = sum of y' of token j over the block
+    const uint p = tid & 7u, kk = tid >> 3u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint k = kk + 32u * i;
+        yq[(pg * K + ib * 128u + k) * 8u + p] = sy[(2u * p) * 129u + k] | (sy[(2u * p + 1u) * 129u + k] << 16u);
+    }
+    if (sub == 0u) ys[(pg * pc.nb + ib) * 16u + j] = amax / 127.0;
+    if (tid < 8u) yc[(pg * pc.nb + ib) * 8u + tid] = 16384u * 65537u - (red_s[(2u * tid) * 16u] + (red_s[(2u * tid + 1u) * 16u] << 16u));
+}
+
+#endif

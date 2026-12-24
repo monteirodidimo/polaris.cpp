@@ -1,0 +1,42 @@
+#version 450
+
+#include "types.glsl"
+#include "generic_binary_head.glsl"
+
+// P0-a (patch 1023): CONCAT along dim 0 where src1 is transposed (nb10 > nb11, e.g. concat(conv_state, transpose(qkv))).
+// 32x32 tile through LDS: reads are coalesced along src1 dim 1, writes are coalesced along dst dim 0. Pure copy, bit-exact.
+#define TILE_DIM 32
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+shared uint sh[TILE_DIM][TILE_DIM + 1];
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint i2 = gl_WorkGroupID.z % p.ne22;
+    const uint i3 = gl_WorkGroupID.z / p.ne22;
+
+    [[unroll]] for (uint y = 0; y < 4; ++y) {
+        const uint i0 = gl_WorkGroupID.x * TILE_DIM + ty + 8 * y;
+        const uint i1 = gl_WorkGroupID.y * TILE_DIM + tx;
+        if (i0 < p.ne20 && i1 < p.ne21) {
+            uint v;
+            if (i0 < p.ne00) {
+                v = uint(data_a[get_aoffset() + i3*p.nb03 + i2*p.nb02 + i1*p.nb01 + i0*p.nb00]);
+            } else {
+                v = uint(data_b[get_boffset() + i3*p.nb13 + i2*p.nb12 + i1*p.nb11 + (i0 - p.ne00)*p.nb10]);
+            }
+            sh[ty + 8 * y][tx] = v;
+        }
+    }
+
+    barrier();
+
+    [[unroll]] for (uint y = 0; y < 4; ++y) {
+        const uint i0 = gl_WorkGroupID.x * TILE_DIM + tx;
+        const uint i1 = gl_WorkGroupID.y * TILE_DIM + ty + 8 * y;
+        if (i0 < p.ne20 && i1 < p.ne21) {
+            data_d[get_doffset() + i3*p.nb23 + i2*p.nb22 + i1*p.nb21 + i0*p.nb20] = D_TYPE(sh[tx][ty + 8 * y]);
+        }
+    }
+}

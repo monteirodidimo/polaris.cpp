@@ -1,0 +1,167 @@
+#version 450
+
+// Polaris F-2 GDN-OUT (patch 1034, GGML_VK_POLARIS_GDNOUT=1): the four serial ops at the Gated DeltaNet output in ONE dispatch
+//   RMS_NORM(128, per head) * w  ->  SWIGLU_split(z, .)  ->  CONT(permute 0,2,1,3 of [128, nk, rep])  ->  MUL(signs) -> FWHT-1024
+// Bit-exact against the unfused chain (rms_norm.comp + swiglu.comp + cont + fwht_signed_w256.comp):
+//   * RMS: ncols = 128 with BLOCK_SIZE = 512 sums zeros for s = 256, 128, so the real order is the tree s = 64, 32, 16, 8, 4, 2, 1 over the
+//     128 squares. Lane t of a half-wave owns i = 4l .. 4l+3 (l = t & 31), so the s = 64..4 stages are subgroupShuffleXor 16, 8, 4, 2, 1 on the
+//     four registers (each add is own + other, commutative, so every lane of the half-wave ends with the same four partials) and s = 2, 1 are
+//     (v0 + v2) + (v1 + v3) in registers.
+//   * value n = (scale * x) * w ; g = (z / (1.0f + exp(-z))) * n  (same expressions as rms_norm.comp / swiglu.comp) ;
+//     v = (g * sign) * (1/sqrt(1024)) with NO contraction (as the `precise` of fwht_signed_w256.comp), then the FWHT-1024 stages of that shader.
+// One workgroup = one 1024-block of the permuted row (8 head slots of 128): block b, token tok.  Slot m = 8b + (t >> 5): c = m % rep, a = m / rep,
+// source head h = a + nk * c (the tiled [hd, nk, rep] -> grouped [hd, rep, nk] feature order of build_hadamard_input).
+// GDNOUT_EMU=1: subgroup shuffles replaced by LDS (test only: lavapipe has subgroup size 8).
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_tok;
+    uint nblk;       // 1024-blocks per token
+    uint nk;
+    uint rep;
+    uint x_off;      // elements (misalign inside the descriptor)
+    uint x_s1;       // head stride (elements)
+    uint x_s2;       // token stride (elements)
+    uint w_off;
+    uint z_off;
+    uint z_s2;       // token stride of z (elements); head stride is 128
+    uint s_off;
+    uint d_off;
+    uint ncols;      // 128 (runtime on purpose: same division lowering as rms_norm.comp)
+    float eps;
+    float scale;     // 1 / sqrt(1024), as ggml_vk_fwht_signed
+};
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly buffer W { float data_w[]; };
+layout(binding = 2, std430) readonly buffer Z { float data_z[]; };
+layout(binding = 3, std430) readonly buffer S { float data_s[]; };
+layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+
+shared float sh[1024];
+
+#ifdef GDNOUT_EMU
+shared float emu[256];
+float shfl(float v, uint m) {
+    const uint t = gl_LocalInvocationID.x;
+    emu[t] = v;
+    barrier();
+    const float o = emu[(t & 192u) | ((t & 63u) ^ m)];
+    barrier();
+    return o;
+}
+#else
+float shfl(float v, uint m) { return subgroupShuffleXor(v, m); }
+#endif
+
+// a multiply that must never be contracted into an fma with the butterfly add that consumes it
+float mulp(float a, float b) {
+    precise float r = a * b;
+    return r;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+#ifdef GDNOUT_EMU
+    const uint lane = t & 63u;
+#else
+    const uint lane = gl_SubgroupInvocationID;   // == t & 63 (subgroup size 64 is required by the host)
+#endif
+    const uint b = gl_WorkGroupID.x;
+    const uint m = b * 8u + (t >> 5);
+    const uint c = m % rep;
+    const uint a = m / rep;
+    const uint h = a + nk * c;
+    const uint i0 = (t & 31u) * 4u;
+
+    for (uint tok = gl_WorkGroupID.y; tok < n_tok; tok += gl_NumWorkGroups.y) {
+        const uint xo = x_off + tok * x_s2 + h * x_s1 + i0;
+        const uint zo = z_off + tok * z_s2 + h * 128u + i0;
+        const uint so = s_off + b * 1024u + 4u * t;
+
+        // every load first
+        float x0 = data_x[xo + 0u], x1 = data_x[xo + 1u], x2 = data_x[xo + 2u], x3 = data_x[xo + 3u];
+        float w0 = data_w[w_off + i0 + 0u], w1 = data_w[w_off + i0 + 1u], w2 = data_w[w_off + i0 + 2u], w3 = data_w[w_off + i0 + 3u];
+        float z0 = data_z[zo + 0u], z1 = data_z[zo + 1u], z2 = data_z[zo + 2u], z3 = data_z[zo + 3u];
+        float s0 = data_s[so + 0u], s1 = data_s[so + 1u], s2 = data_s[so + 2u], s3 = data_s[so + 3u];
+
+        // sum of squares in the tree order of rms_norm.comp
+        float q0 = x0 * x0, q1 = x1 * x1, q2 = x2 * x2, q3 = x3 * x3;
+        q0 += shfl(q0, 16u); q1 += shfl(q1, 16u); q2 += shfl(q2, 16u); q3 += shfl(q3, 16u);   // s = 64
+        q0 += shfl(q0, 8u);  q1 += shfl(q1, 8u);  q2 += shfl(q2, 8u);  q3 += shfl(q3, 8u);    // s = 32
+        q0 += shfl(q0, 4u);  q1 += shfl(q1, 4u);  q2 += shfl(q2, 4u);  q3 += shfl(q3, 4u);    // s = 16
+        q0 += shfl(q0, 2u);  q1 += shfl(q1, 2u);  q2 += shfl(q2, 2u);  q3 += shfl(q3, 2u);    // s = 8
+        q0 += shfl(q0, 1u);  q1 += shfl(q1, 1u);  q2 += shfl(q2, 1u);  q3 += shfl(q3, 1u);    // s = 4
+        const float sum = (q0 + q2) + (q1 + q3);                                               // s = 2, 1
+
+        const float mean = sum / float(ncols);
+        const float rs = inversesqrt(mean + eps);
+
+        // RMS_NORM * w, then silu(z) * n  (swiglu_split(z, n))
+        const float n0 = rs * x0 * w0, n1 = rs * x1 * w1, n2 = rs * x2 * w2, n3 = rs * x3 * w3;
+        const float g0 = z0 / (1.0f + exp(-z0)) * n0;
+        const float g1 = z1 / (1.0f + exp(-z1)) * n1;
+        const float g2 = z2 / (1.0f + exp(-z2)) * n2;
+        const float g3 = z3 / (1.0f + exp(-z3)) * n3;
+
+        float r0 = mulp(mulp(g0, s0), scale);
+        float r1 = mulp(mulp(g1, s1), scale);
+        float r2 = mulp(mulp(g2, s2), scale);
+        float r3 = mulp(mulp(g3, s3), scale);
+
+        // h = 1
+        { const float a0 = r0, a1 = r1, a2 = r2, a3 = r3;
+          r0 = a0 + a1; r1 = a0 - a1; r2 = a2 + a3; r3 = a2 - a3; }
+        // h = 2
+        { const float a0 = r0, a1 = r1, a2 = r2, a3 = r3;
+          r0 = a0 + a2; r2 = a0 - a2; r1 = a1 + a3; r3 = a1 - a3; }
+
+        // h = 4 .. 128
+        [[unroll]]
+        for (uint hh = 1u; hh < 64u; hh <<= 1) {
+            const bool lo = (lane & hh) == 0u;
+            const float o0 = shfl(r0, hh);
+            const float o1 = shfl(r1, hh);
+            const float o2 = shfl(r2, hh);
+            const float o3 = shfl(r3, hh);
+            r0 = lo ? r0 + o0 : o0 - r0;
+            r1 = lo ? r1 + o1 : o1 - r1;
+            r2 = lo ? r2 + o2 : o2 - r2;
+            r3 = lo ? r3 + o3 : o3 - r3;
+        }
+
+        // h = 256, 512: t bit 6 is p bit 8, t bit 7 is p bit 9
+        sh[0u * 256u + t] = r0;
+        sh[1u * 256u + t] = r1;
+        sh[2u * 256u + t] = r2;
+        sh[3u * 256u + t] = r3;
+        barrier();
+
+        const bool b8 = (t & 64u) != 0u;
+        const bool b9 = (t & 128u) != 0u;
+        float res[4];
+        [[unroll]]
+        for (uint i = 0u; i < 4u; ++i) {
+            const float aa = sh[i * 256u + t];
+            const float bb = sh[i * 256u + (t ^ 64u)];
+            const float cc = sh[i * 256u + (t ^ 128u)];
+            const float dd = sh[i * 256u + (t ^ 192u)];
+            const float u = b8 ? bb - aa : aa + bb;
+            const float w = b8 ? dd - cc : cc + dd;
+            res[i] = b9 ? w - u : u + w;
+        }
+        barrier();
+
+        const uint ro = (b + nblk * tok) * 1024u;
+        [[unroll]]
+        for (uint i = 0u; i < 4u; ++i) {
+            data_d[d_off + ro + 4u * t + i] = res[i];
+        }
+    }
+}

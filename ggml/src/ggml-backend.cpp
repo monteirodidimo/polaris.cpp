@@ -1237,6 +1237,9 @@ struct ggml_backend_sched {
 
     bool op_offload;
 
+    // polaris 1165: byte budget of offloaded (host) weights per split; 0 = upstream (one split per offloaded weight)
+    size_t offload_split_bytes;
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -1718,6 +1721,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         split->i_start = 0;
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
+        size_t polaris_w_bytes = 0; // polaris 1165: bytes of offloaded weights already copied for the current split
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -1732,6 +1736,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // check if we should start a new split based on the sources of the current node
             bool need_new_split = false;
             if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
+                size_t polaris_add = 0; // polaris 1165: bytes of the not-yet-copied offloaded weights this node would add
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
                     if (src == NULL) {
@@ -1743,9 +1748,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
                             need_new_split = true;
-                            break;
+                            if (tensor_id_copy(hash_id(src), cur_backend_id, 0) == NULL) {
+                                polaris_add += ggml_nbytes(src);
+                            }
                         }
                     }
+                }
+                // polaris 1165: keep several offloaded weights in one split while the budget allows (fewer syncs, fusion kept)
+                if (need_new_split && sched->offload_split_bytes > 0 && polaris_w_bytes + polaris_add <= sched->offload_split_bytes) {
+                    need_new_split = false;
                 }
             }
 
@@ -1767,6 +1778,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->i_start = i;
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
+                polaris_w_bytes = 0;
             }
 
             // find inputs that are not on the same backend
@@ -1799,6 +1811,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             ggml_backend_sched_split_inputs_grow(split);
                         }
                         split->inputs[n_inputs] = src;
+                        if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                            polaris_w_bytes += ggml_nbytes(src);
+                        }
                     }
                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
                 }
@@ -2344,6 +2359,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
+    sched->offload_split_bytes = 0;
 
     ggml_backend_sched_reset(sched);
 
@@ -2528,6 +2544,12 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
 
     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+}
+
+// polaris 1165: byte budget of offloaded host weights per split (0 = upstream: a new split for every offloaded weight)
+void ggml_backend_sched_set_offload_split_bytes(ggml_backend_sched_t sched, size_t bytes) {
+    GGML_ASSERT(sched);
+    sched->offload_split_bytes = bytes;
 }
 
 void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {

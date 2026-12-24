@@ -1,0 +1,23 @@
+#version 450
+// Split-K reduction for ptq1_0_x4_gemv.comp in fixed order (deterministic), plus the BIAS0/BIAS1 mat-vec fusions
+// (same semantics as mul_mat_vec_base.glsl for a single batch: out[col][row] += f0[col][row] (+ f1[col][row])).
+// Column (token) index = gl_WorkGroupID.y.  Partial layout: part[(col * n_slices + slice) * n_rows + row].
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer P  { float part[]; };
+layout(binding = 1) writeonly buffer O { float outv[]; };
+layout(binding = 2) readonly buffer F0 { float f0[]; };
+layout(binding = 3) readonly buffer F1 { float f1[]; };
+layout(push_constant) uniform PC { uint n_rows; uint n_slices; uint fusion_flags; } pc;
+#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
+#define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
+void main() {
+    const uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.n_rows) return;
+    const uint col = gl_WorkGroupID.y;
+    float s = 0.0;
+    for (uint i = 0u; i < pc.n_slices; ++i) s += part[(col * pc.n_slices + i) * pc.n_rows + row];
+    const uint o = col * pc.n_rows + row;
+    if ((pc.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0u) s += f0[o];
+    if ((pc.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0u) s += f1[o];
+    outv[o] = s;
+}

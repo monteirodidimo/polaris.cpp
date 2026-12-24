@@ -1,0 +1,204 @@
+#version 450
+
+// Polaris F-1 RFW (patch 1033): RMS_NORM(5120) * weight, then (v * sign) * scale and FWHT-1024, in ONE dispatch.
+// Replaces RMS_NORM_MUL (rms_norm.comp, BLOCK_SIZE 512) + fused_fwht_signed (fwht_signed_w256.comp). Bit-exact against that pair:
+//   - phase 1 reproduces the rms_norm.comp sum: 512 virtual threads t, per-thread sum over x[t + 512 i] (i = 0..9, in order, from 0),
+//     then the LDS tree s = 256, 128, ..., 1 (a two-term add is commutative, so the pairing is the same). One lane of this 256-lane
+//     workgroup plays the virtual threads t and t + 256.
+//   - scale = inversesqrt(sum / float(ncols) + eps) with ncols from a push constant (runtime rcp, same ISA as rms_norm.comp)
+//   - v = (scale * x) * w ; y = v (stored only when write_y) ; r = (v * sign) * fwht_scale with `precise`, then the R2 FWHT-1024.
+// Grid: (5, n_rows, 1): workgroup (blk, row) owns elements blk*1024 .. blk*1024+1023 of its row but reads the whole 5120-float row (20 KB, L2).
+// All 32 global loads are issued before the first barrier; the opaque zero (push constant, always 0.0f) pins them there (NIR/ACO would
+// sink readonly loads past barriers down to the first use).
+// RFW_EMU=1: subgroup ops replaced by LDS (test only: lavapipe has subgroup size 8).
+
+#extension GL_EXT_control_flow_attributes : require
+#ifndef RFW_EMU
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint  ncols;      // 5120
+    uint  x_off;      // element offsets (misalign) of x, weight, signs, y, dst
+    uint  w_off;
+    uint  s_off;
+    uint  y_off;
+    uint  d_off;
+    uint  write_y;    // 1: also store y = norm * weight
+    float eps;
+    float scale;      // FWHT scale 1/sqrt(1024)
+    float zero;       // always 0.0f
+};
+
+layout(binding = 0, std430) readonly  buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly  buffer W { float data_w[]; };
+layout(binding = 2, std430) readonly  buffer S { float data_s[]; };
+layout(binding = 3, std430) writeonly buffer Y { float data_y[]; };
+layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+
+shared float sh[1024];
+shared float sh_sum;
+
+#ifdef RFW_EMU
+shared float emu[256];
+float xor_shuffle(float v, uint h) {
+    const uint t = gl_LocalInvocationID.x;
+    emu[t] = v;
+    barrier();
+    const float o = emu[(t & 192u) | ((t & 63u) ^ h)];
+    barrier();
+    return o;
+}
+#else
+float xor_shuffle(float v, uint h) { return subgroupShuffleXor(v, h); }
+#endif
+
+// no contraction: (v * s) * scale rounded exactly as in fwht_signed_w256.comp. `precise` lives in its own function so that it does not
+// propagate (glslang marks every operation that feeds a precise value) into the norm above, whose rounding must stay that of rms_norm.comp.
+float sign_scale(float v, float s) {
+    precise float q = v * s * scale;
+    return q;
+}
+
+void main() {
+    const uint t   = gl_LocalInvocationID.x;
+    const uint blk = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint rb  = x_off + row * 5120u;
+
+    float xa[10];
+    float xb[10];
+    [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+        xa[i] = data_x[rb + t + 512u * i];
+    }
+    [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+        xb[i] = data_x[rb + t + 256u + 512u * i];
+    }
+    const uint c0 = blk * 1024u + 4u * t;
+    float xc[4];
+    float wc[4];
+    float sc[4];
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        xc[k] = data_x[rb + c0 + k];
+    }
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        wc[k] = data_w[w_off + c0 + k];
+    }
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        sc[k] = data_s[s_off + c0 + k];
+    }
+
+    // per-thread partial sums, same expression and order as rms_norm.comp (sum starts at 0, sum += xi * xi)
+    float p0 = 0.0f;
+    float p1 = 0.0f;
+    [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+        p0 += xa[i] * xa[i];
+    }
+    [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+        p1 += xb[i] * xb[i];
+    }
+    uint dep = 0u;
+    [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+        dep |= floatBitsToUint(xa[i]) | floatBitsToUint(xb[i]);
+    }
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        dep |= floatBitsToUint(xc[k]) | floatBitsToUint(wc[k]) | floatBitsToUint(sc[k]);
+    }
+    p0 = uintBitsToFloat(floatBitsToUint(p0) | (dep & floatBitsToUint(zero)));
+
+    // tree: virtual thread t (own p0) += virtual thread t + 256 (p1)
+    float sum = p0 + p1;
+    sh[t] = sum;
+    barrier();
+    if (t < 128u) {
+        sum += sh[t + 128u];
+        sh[t] = sum;
+    }
+    barrier();
+    // s = 64: only lanes 0..63 add (reads 64..127, stored above); s = 32 .. 1: XOR shuffle in the wave. Lane 0 ends with the same
+    // pairing as the LDS tree (a + b == b + a exactly); the other lanes hold junk that lane 0 never reads.
+    sum += (t < 64u) ? sh[(t + 64u) & 255u] : 0.0f;
+    sum += xor_shuffle(sum, 32u);
+    sum += xor_shuffle(sum, 16u);
+    sum += xor_shuffle(sum, 8u);
+    sum += xor_shuffle(sum, 4u);
+    sum += xor_shuffle(sum, 2u);
+    sum += xor_shuffle(sum, 1u);
+    if (t == 0u) {
+        sh_sum = sum;
+    }
+    barrier();
+    sum = sh_sum;
+
+    const float mean = sum / float(ncols);
+    const float nscale = inversesqrt(mean + eps);
+
+    float r0, r1, r2, r3;
+    {
+        const float v0 = nscale * xc[0] * wc[0];
+        const float v1 = nscale * xc[1] * wc[1];
+        const float v2 = nscale * xc[2] * wc[2];
+        const float v3 = nscale * xc[3] * wc[3];
+        if (write_y != 0u) {
+            const uint yb = y_off + row * 5120u + c0;
+            data_y[yb + 0u] = v0;
+            data_y[yb + 1u] = v1;
+            data_y[yb + 2u] = v2;
+            data_y[yb + 3u] = v3;
+        }
+        r0 = sign_scale(v0, sc[0]);
+        r1 = sign_scale(v1, sc[1]);
+        r2 = sign_scale(v2, sc[2]);
+        r3 = sign_scale(v3, sc[3]);
+    }
+
+    // ---- FWHT-1024, identical to fwht_signed_w256.comp (element p = 4*t + i in lane t, register i) ----
+    const uint lane = t & 63u;
+    // h = 1
+    { const float a0 = r0, a1 = r1, a2 = r2, a3 = r3;
+      r0 = a0 + a1; r1 = a0 - a1; r2 = a2 + a3; r3 = a2 - a3; }
+    // h = 2
+    { const float a0 = r0, a1 = r1, a2 = r2, a3 = r3;
+      r0 = a0 + a2; r2 = a0 - a2; r1 = a1 + a3; r3 = a1 - a3; }
+    // h = 4 .. 128
+    [[unroll]]
+    for (uint h = 1u; h < 64u; h <<= 1) {
+        const bool lo = (lane & h) == 0u;
+        const float o0 = xor_shuffle(r0, h);
+        const float o1 = xor_shuffle(r1, h);
+        const float o2 = xor_shuffle(r2, h);
+        const float o3 = xor_shuffle(r3, h);
+        r0 = lo ? r0 + o0 : o0 - r0;
+        r1 = lo ? r1 + o1 : o1 - r1;
+        r2 = lo ? r2 + o2 : o2 - r2;
+        r3 = lo ? r3 + o3 : o3 - r3;
+    }
+    // h = 256, 512
+    sh[0u * 256u + t] = r0;
+    sh[1u * 256u + t] = r1;
+    sh[2u * 256u + t] = r2;
+    sh[3u * 256u + t] = r3;
+    barrier();
+    const bool b8 = (t & 64u) != 0u;
+    const bool b9 = (t & 128u) != 0u;
+    float res[4];
+    [[unroll]]
+    for (uint i = 0u; i < 4u; ++i) {
+        const float a = sh[i * 256u + t];
+        const float b = sh[i * 256u + (t ^ 64u)];
+        const float c = sh[i * 256u + (t ^ 128u)];
+        const float d = sh[i * 256u + (t ^ 192u)];
+        const float u = b8 ? b - a : a + b;
+        const float w = b8 ? d - c : c + d;
+        res[i] = b9 ? w - u : u + w;
+    }
+    const uint db = d_off + row * 5120u + c0;
+    [[unroll]]
+    for (uint i = 0u; i < 4u; ++i) {
+        data_d[db + i] = res[i];
+    }
+}

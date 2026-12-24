@@ -1,0 +1,90 @@
+#version 450
+// Polaris patch 1061: RMS_NORM / RMS_NORM+MUL for rows with ncols <= 512 on gfx803 (wave64): ONE wave64 per row, 8 elements per lane,
+// instead of the generic 512-lane workgroup (rms_norm_mul_f32: 12 381 ISA instructions, 190 barriers, 1 222 s_waitcnt, cold I-cache on every dispatch).
+// Bit-exact with rms_norm.comp (num_iters = 1, BLOCK_SIZE = 512): the summation tree is reproduced exactly.
+//   tree of the original: v[t] = x[t]^2 (t < 512, 0 beyond ncols); s = 256,128,64: v[t] += v[t + s]; then s = 32 .. 1 (lanes 0..s-1).
+//   here lane l holds v[l + 64k], k = 0..7:  p_k = v_k + v_(k+4) (s=256), q_k = p_k + p_(k+2) (s=128), u = q_0 + q_1 (s=64), then the butterfly 32..1.
+// Same final expression order as the original: value = (scale * x) * w. `precise` keeps the compiler from re-associating or fusing anything.
+// Gate: host, GGML_VK_POLARIS_RMS_S512=1 (default OFF).
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#include "generic_binary_head.glsl"
+#include "types.glsl"
+
+layout (constant_id = 1) const bool do_multiply = false;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint ncols     = p.ne00;
+    const uint nrows     = gl_NumWorkGroups.x;
+    const uint nchannels = p.ne02;
+    const uint nsamples  = p.ne03;
+
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint stride_row     = p.nb01;
+    const uint stride_channel = p.nb02;
+    const uint stride_sample  = p.nb03;
+
+    for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
+        for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+            const uint a_offset = samp*stride_sample + channel*stride_channel + row*stride_row + get_aoffset();
+            const uint b_offset = src1_idx(0, row, channel, samp) + get_boffset();
+            const uint d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
+
+            precise float x[8];
+            [[unroll]] for (uint k = 0; k < 8; ++k) {
+                const uint col = tid + 64u * k;
+                x[k] = col < ncols ? data_a[a_offset + col] : 0.0;
+            }
+            precise float q[8];
+            [[unroll]] for (uint k = 0; k < 8; ++k) {
+                q[k] = x[k] * x[k];
+            }
+            precise float pp0 = q[0] + q[4];
+            precise float pp1 = q[1] + q[5];
+            precise float pp2 = q[2] + q[6];
+            precise float pp3 = q[3] + q[7];
+            precise float r0 = pp0 + pp2;
+            precise float r1 = pp1 + pp3;
+            precise float sum = r0 + r1;
+            [[unroll]] for (uint s = 32; s > 0; s >>= 1) {
+                precise float other = subgroupShuffle(sum, (tid + s) & 63u);
+                sum = sum + other;
+            }
+            sum = subgroupShuffle(sum, 0u);
+
+            const float mean  = sum / float(ncols);
+            const float scale = inversesqrt(mean + float(p.param1));
+
+            if (do_multiply) {
+                if (ncols > p.ne10) {
+                    [[unroll]] for (uint k = 0; k < 8; ++k) {
+                        const uint col = tid + 64u * k;
+                        if (col < ncols) {
+                            data_d[d_offset + col] = D_TYPE(scale * float(data_a[a_offset + col]) * float(data_b[b_offset + fastmod(col, p.ne10)]));
+                        }
+                    }
+                } else {
+                    [[unroll]] for (uint k = 0; k < 8; ++k) {
+                        const uint col = tid + 64u * k;
+                        if (col < ncols) {
+                            data_d[d_offset + col] = D_TYPE(scale * float(data_a[a_offset + col]) * float(data_b[b_offset + col]));
+                        }
+                    }
+                }
+            } else {
+                [[unroll]] for (uint k = 0; k < 8; ++k) {
+                    const uint col = tid + 64u * k;
+                    if (col < ncols) {
+                        data_d[d_offset + col] = D_TYPE(scale * float(data_a[a_offset + col]));
+                    }
+                }
+            }
+        }
+    }
+}

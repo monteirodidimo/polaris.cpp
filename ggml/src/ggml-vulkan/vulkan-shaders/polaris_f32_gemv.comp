@@ -1,0 +1,115 @@
+#version 450
+// polaris.cpp -- GEMV F32 "baixo" (poucas linhas, K grande) para gfx803 (GCN4, wave64, RADV/ACO). Dono: Sonnet.
+// Fonte da verdade do shader polaris_f32_gemv.comp do patch 1003 (fork PrismML); modelo numerico em
+// tests/kernel/test_f32_gemv_fwht_model.cpp; metodo em docs/arch/f32-gemv-gcn.md.
+//
+//   d0[r] = sum_k A0[r][k] * x[k]            r in [0, m0)
+//   d1[r] = sum_k A1[r][k] * x[k]            r in [0, m1)        (fusao ssm_alpha + ssm_beta: mesmo x)
+//
+// Por que o matvec generico fica em ~96 GB/s para M = 48, K = 5120 (ssm_alpha/beta do Bonsai):
+//   1 linha por workgroup de 1 wave (K_PER_ITER = 4, 20 iteracoes dependentes por lane) => so 48 waves em voo
+//   em 36 CUs, ~1,3 wave/CU: nao ha paralelismo de memoria suficiente para saturar o controlador.
+// Aqui:
+//   * 1 workgroup = 1 linha, 4 waves INDEPENDENTES dividem o K (split-K dentro do workgroup);
+//   * leitura vec4 (dwordx4) coalescida e INTERCALADA entre as waves: na iteracao u, a wave w le os vec4
+//     [(u*4 + w)*64, +64) -> as 4 waves cobrem 4 KB contiguos (como o U2 do ubench: 224 vs 173 GB/s);
+//   * UNROLL cargas de A e de x sao emitidas antes de qualquer FMA (todas em voo ao mesmo tempo);
+//     K = 5120 -> 1280 vec4 = exatamente 1 passada com UNROLL = 5 (20 VGPR de A + 20 de x);
+//   * reducao: subgroupAdd (DPP no ACO) e 4 parciais somados em ordem fixa via LDS (deterministico, sem atomicos).
+// Sem espera ativa, sem atomicos. Exige subgroupSize == 64 e workgroup de 256 (host garante).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// vec4 de A e de x em voo por lane. Macro (nao spec constant): os arrays av[]/bv[] precisam de tamanho e laco conhecidos na
+// compilacao do GLSL para ficarem em VGPR (sem scratch). 5 cobre K = 5120 em exatamente 1 passada.
+#ifndef UNROLL
+#define UNROLL 5
+#endif
+// MC3 (patch 1026, GGML_VK_POLARIS_LOWM_NC): NUM_COLS activation columns (MTP verification, ne11 = 2..4) share every vec4 of A that is loaded: A stays in registers once per iteration and
+// the loop runs over the NUM_COLS columns of x (x column c = xv[c * k4 + i]; outputs d0[c * m0 + r], d1[c * m1 + r]). The per-column order of operations is the one of NUM_COLS = 1
+// (a lane visits the elements n = 0, 1, ... of its stride in order whatever UNROLL is), so each column is bit-identical to the single-column kernel.
+#ifndef NUM_COLS
+#define NUM_COLS 1
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer A0 { vec4 a0[]; };
+layout(binding = 1) readonly  buffer A1 { vec4 a1[]; };
+layout(binding = 2) readonly  buffer X  { vec4 xv[]; };
+layout(binding = 3) writeonly buffer D0 { float d0[]; };
+layout(binding = 4) writeonly buffer D1 { float d1[]; };
+
+layout(push_constant) uniform PC {
+    uint k4;     // K / 4
+    uint m0;     // linhas da matriz 0
+    uint m1;     // linhas da matriz 1 (0 = matriz unica; A1/D1 sao ignorados)
+    uint lda0;   // stride de linha da matriz 0, em vec4
+    uint lda1;   // stride de linha da matriz 1, em vec4
+} pc;
+
+const uint NW = 4u;   // waves por linha (256 / 64)
+shared float red[NW * NUM_COLS];
+
+// O laco e duplicado por macro para que cada ramo (matriz 0 / 1) seja uniforme no workgroup e as
+// cargas fiquem como `buffer_load_dwordx4` simples (sem select entre dois buffers).
+#define DOT_ROW(AB, BASE)                                                                  \
+    for (uint i0 = 0; i0 < pc.k4; i0 += NW * 64u * uint(UNROLL)) {                         \
+        vec4 av[UNROLL];                                                                   \
+        vec4 bv[NUM_COLS * UNROLL];                                                        \
+        [[unroll]] for (uint u = 0; u < uint(UNROLL); ++u) {                                     \
+            const uint i = i0 + (u * NW + w) * 64u + l;                                    \
+            const bool ok = i < pc.k4;                                                     \
+            av[u] = ok ? AB[(BASE) + i] : vec4(0.0);                                       \
+            [[unroll]] for (uint c = 0; c < uint(NUM_COLS); ++c)                           \
+                bv[c * uint(UNROLL) + u] = ok ? xv[c * pc.k4 + i] : vec4(0.0);             \
+        }                                                                                  \
+        [[unroll]] for (uint u = 0; u < uint(UNROLL); ++u) {                                     \
+            [[unroll]] for (uint c = 0; c < uint(NUM_COLS); ++c) {                         \
+                const vec4 b = bv[c * uint(UNROLL) + u];                                   \
+                acc[c] = fma(av[u].x, b.x, acc[c]);                                        \
+                acc[c] = fma(av[u].y, b.y, acc[c]);                                        \
+                acc[c] = fma(av[u].z, b.z, acc[c]);                                        \
+                acc[c] = fma(av[u].w, b.w, acc[c]);                                        \
+            }                                                                              \
+        }                                                                                  \
+    }
+
+void main() {
+    const uint row    = gl_WorkGroupID.x;           // 0 .. m0 + m1 - 1
+    const uint w      = gl_SubgroupID;              // 0..3
+    const uint l      = gl_SubgroupInvocationID;    // 0..63
+    const bool second = row >= pc.m0;
+    const uint r      = second ? row - pc.m0 : row;
+
+    float acc[NUM_COLS];
+    [[unroll]] for (uint c = 0; c < uint(NUM_COLS); ++c) acc[c] = 0.0;
+    if (second) {
+        const uint base = r * pc.lda1;
+        DOT_ROW(a1, base)
+    } else {
+        const uint base = r * pc.lda0;
+        DOT_ROW(a0, base)
+    }
+
+    [[unroll]] for (uint c = 0; c < uint(NUM_COLS); ++c) {
+        const float t = subgroupAdd(acc[c]);
+        if (l == 0u) {
+            red[c * NW + w] = t;
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationID.x < uint(NUM_COLS)) {
+        const uint c = gl_LocalInvocationID.x;
+        float s = 0.0;
+        [[unroll]] for (uint i = 0; i < NW; ++i) {
+            s += red[c * NW + i];
+        }
+        if (second) {
+            d1[c * pc.m1 + r] = s;
+        } else {
+            d0[c * pc.m0 + r] = s;
+        }
+    }
+}

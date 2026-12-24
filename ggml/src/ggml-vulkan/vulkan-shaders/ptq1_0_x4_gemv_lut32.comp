@@ -1,0 +1,941 @@
+#version 450
+// Integrated from polaris.cpp src/shaders/ptq1_0_gemv_lut32.comp (patches 0004, 0005: NUM_COLS up to 8 in column groups). Weights in the IBCH layout (pc.ibmajor = 2) or rg-major (0).
+// Defines set by vulkan-shaders-gen.cpp: NUM_COLS (1..8), LUT32_LDS (0 = shuffle variant), PART_COLMAJOR=1 (partials [col][slice][row] for ptq1_0_x4_reduce.comp).
+// polaris.cpp -- GEMV PTQ1_0 K4b: LUT dividida 3+2 trits POR WAVE, sem barreira de workgroup, gfx803 (wave64).  Dono: Sonnet.
+// out[c][N] = W[N x K] * y[c][K], c = 0..NUM_COLS-1. Mesmo repack K2-R4 (112 B/4 linhas) e mesmo reduce do v1/v0.
+// Modelo C++ lane-a-lane: tests/kernel/lut32_model.h (emulate_lut32) -- manter a ordem das operacoes igual.
+//
+// Byte b de qs (5 trits MSD-primeiro = digitos base-3 de q = floor(243 b/256)) -> parte alta H (3 trits, 0..26) e baixa L (2 trits, 0..8):
+//   m = 27*b ; H = m >> 8 ; r = m & 255 ; L = (9*r) >> 8        (exato p/ b = 0..255, verificado no ctest)
+// qh (4 trits): mesma conta com 9*b (H 2 trits 0..8, L 2 trits 0..8).
+// Em registro: 2 bytes por palavra de 16 bits (ev = w & 0x00FF00FF, od = (w>>8) & 0x00FF00FF): 1 v_mul_u32_u24 decodifica 2 bytes
+// (operandos < 2^24; campos de 16 bits nao se sobrepoem pois 255*27 < 2^13). Indices = bytes 1 e 3 do produto (bfe / shr 24).
+//
+// Tabelas (f32, centradas): tabH[j] = sum_i (dig_i(j)-1)*y[el(p,i)] (27 entradas), tabL[j] (9). Uma posicao p por vez.
+//   * LUT32_LDS=1 (padrao, ds_read_b32; medido ~3x mais barato que ds_bpermute): cada wave escreve as tabelas de 2 posicoes
+//     (LUT32_PAIR=1) numa regiao PRIVADA da LDS (48 floats por posicao e coluna) e as le sem barreira de WG: so
+//     subgroupMemoryBarrierShared()+subgroupBarrier() (wave64 = lockstep; vira s_waitcnt). LDS por WG = 4 waves * 2 * NC * 192 B.
+//   * LUT32_LDS=0: tabelas em VGPR (lane j = entrada j) e lookup por subgroupShuffle (ds_bpermute, ~5x mais caro).
+// Mapeamento: WG = 256 lanes = 4 waves independentes; lane = 1 grupo de 4 linhas (rg = WG.y*256 + lane); WG.x = fatia split-K de `bps`
+// blocos; part[] como em ptq1_0_gemv_lut.comp (PART_COLMAJOR). Sem return antecipado (todas as lanes executam os shuffles/barreiras).
+// acc[c][r] = fma(d_r, soma das entradas H+L da(s) posicao(oes) do passo, acc) (soma em ordem Ha,La,Hb,Lb). Ordem por bloco: qh (p=24,25), depois chunks 0..5 (PAIR: meia ev = bytes 0,2; meia od = 1,3).
+//
+// NUM_COLS 5..8 (patch 0005, docs/arch/lut32-c8.md): as colunas sao processadas em GRUPOS de <= CG (=LUT32_CG, padrao 4) por palavra de pesos
+//   carregada: o chunk `cur` e as acc[8] ficam em registro; para cada grupo g (colunas c0 = g*CG ..) do_half constroi as tabelas SO do grupo
+//   (regiao de LDS reutilizada, WSYNC antes de reescrever), faz os lookups e acumula acc[c0+c]. A ordem das operacoes por coluna nao muda
+//   (mesma soma Ha,La,Hb,Lb e mesmo fma por posicao), logo a numerica por coluna == N=1. LDS/WG = 4 waves * SLOTS * CG * 192 B (6 KB p/ CG=4).
+//   Sem _shfl para NUM_COLS > 4 (tabelas em VGPR estourariam o orcamento).
+// Defines: NUM_COLS (1..8), LUT32_CG (4: colunas por grupo), LUT32_LDS (1), LUT32_PAIR (1: 2 posicoes por passo, indices por palavra de 16 bits; 0: 1 posicao, 6 ops/byte, menos VGPR),
+//   LUT32_PF (prefetch do chunk seguinte; padrao 1 se NUM_COLS<=2), PART_COLMAJOR (0); layout via pc.ibmajor (0 rg-major K2-R4; 1 [ib][rg], so bench; 2 IBCH [ib][ch][rg] = layout oficial do fork, patch 0004, ver ptq1_0_x4.h).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef NUM_COLS
+#define NUM_COLS 1
+#endif
+#ifndef LUT32_LDS
+#define LUT32_LDS 1
+#endif
+#ifndef LUT32_CG
+#define LUT32_CG 4
+#endif
+#if NUM_COLS < 1 || NUM_COLS > 8
+#error "NUM_COLS deve estar em 1..8"
+#endif
+#if NUM_COLS < LUT32_CG
+#define CG NUM_COLS
+#else
+#define CG LUT32_CG
+#endif
+#ifndef LUT32_VEC
+#define LUT32_VEC 0
+#endif
+// MC1 (patch 1025, GGML_VK_POLARIS_LUT243=1; docs/arch/mtp-multicol.md section 3): LUT243=1 replaces the per-wave 27+9 tables by ONE 243-entry table per (position, column) shared by the
+// whole workgroup (each of the 256 lanes builds the entry j = lane of every table of the step), double-buffered in LDS: ONE s_barrier per step, 2 ds_read_b32 per (row, step, column)
+// instead of 4. NUM_COLS 2..4 only. Not bit-exact with LUT243=0 (sum order changes); the model is tests/kernel/lut32_model.h emulate_lut243.
+#ifndef LUT243
+#define LUT243 0
+#endif
+#if LUT243 && (NUM_COLS < 2 || NUM_COLS > 4)
+#error "LUT243=1 needs NUM_COLS in 2..4"
+#endif
+#if LUT32_VEC && (!LUT32_LDS || !LUT32_PAIR || NUM_COLS < 2)
+#error "LUT32_VEC=1 exige LUT32_LDS=1, LUT32_PAIR=1 e NUM_COLS >= 2"
+#endif
+#if !LUT32_LDS && NUM_COLS > 4
+#error "LUT32_LDS=0 (shfl) so ate NUM_COLS 4"
+#endif
+#ifndef LUT32_PAIR
+#define LUT32_PAIR 1
+#endif
+#ifndef LUT32_PF
+#if NUM_COLS <= 2
+#define LUT32_PF 1
+#else
+#define LUT32_PF 0
+#endif
+#endif
+// 1145 PFD (docs/arch/decode-gemv-v2.md 4.1): LUT32_PFD = how many chunks ahead each wave keeps in flight (1 = the original one-chunk lookahead, bit-identical code).
+// A ring of PFD uvec4 registers is filled in linear chunk order (ib, ch = 6, 0, 1, .., 5) across block boundaries up to ib1; consumption order and sums are unchanged
+// (bit-exact: only WHEN the loads are issued changes). Static indices only (full unroll), no scratch.
+#ifndef LUT32_PFD
+#define LUT32_PFD 1
+#endif
+#if LUT32_PFD < 1 || LUT32_PFD > 6
+#error "LUT32_PFD must be 1..6"
+#endif
+#if LUT32_PFD > 1 && !LUT32_PF
+#error "LUT32_PFD > 1 needs LUT32_PF=1"
+#endif
+// 1148 TAIL-LITE (4.3): bit-exact shorter tail. (a) the last WG uses its own partial from the register file (same bits as the value it stored); (b) partials are read in
+// batches of 6 (GLU: both sums interleaved, 2+2); (c) NUM_COLS > 1 percol: the acquire memoryBarrierBuffer only in WGs that are the last of some column.
+#ifndef POLARIS_TAILLITE
+#define POLARIS_TAILLITE 0
+#endif
+#ifndef TAILLITE_G
+#define TAILLITE_G 2   // GLU tail: partials per batch of EACH of the two interleaved sums
+#endif
+#ifndef TAILLITE_B
+#define TAILLITE_B 6   // partials per batch in the single/non-GLU tail (4 = the original batching). 8 raises the pipeline to 60 VGPR (gfx803 offline), 6 stays at 48
+#endif
+#ifndef PART_COLMAJOR
+#define PART_COLMAJOR 0
+#endif
+// POLARIS_TAIL (patch 1010, docs/arch/fusion-design.md F2): split-K WITHOUT the reduce dispatch. Every WG writes its partials as before, then
+// bumps a per-(call, WG.y) counter; the WG that sees `target - 1` is the last of its 1024-row block and re-reads ALL the partials of the
+// block from memory in slice order 0..ns-1 (same chain as ptq1_0_x4_reduce.comp), adds f0/f1 and writes D. Nobody waits for anybody
+// (wait-free, no spin): AGENTS.md 9.4 does not apply. Requires PART_COLMAJOR=1. The only atomic is a uint counter.
+#ifndef POLARIS_TAIL
+#define POLARIS_TAIL 0
+#endif
+#if POLARIS_TAIL && !PART_COLMAJOR
+#error "POLARIS_TAIL needs PART_COLMAJOR=1"
+#endif
+#if POLARIS_TAILLITE && !POLARIS_TAIL
+#error "POLARIS_TAILLITE needs POLARIS_TAIL=1"
+#endif
+#if LUT243 && (!LUT32_LDS || !LUT32_PAIR || LUT32_VEC)
+#error "LUT243=1 needs LUT32_LDS=1, LUT32_PAIR=1, LUT32_VEC=0"
+#endif
+// V16 (patch 1074, docs/arch/mtp-verify-v2.md S10.4; core in ptq1_0_gemv_v16.glsl): GEMV for ne11 = 1..4 with integer tables and L16 activations quantised in the kernel (the numerics of the 1069 prefill GEMM),
+// one split-K plan for every N. -DV16_R=2 (default): 256 lanes x 2 rows per lane = 512 rows per WG (the weights are read as dwordx2), partials exchanged through the LDS at the end so the epilogue below is
+// unchanged; V16_R=4: 4 rows per lane (1024 rows per WG). -DFLUSHU=2 (F2, default) | 1 (F1). Needs IBCH (pc.ibmajor = 2) and no other variant flag. Output chain: ONE fp32 chain per (column, row, slice).
+#ifndef V16
+#define V16 0
+#endif
+#if V16
+#if NUM_COLS < 1 || NUM_COLS > 4
+#error "V16=1 needs NUM_COLS in 1..4"
+#endif
+#if LUT243 || LUT32_VEC
+#error "V16=1 is exclusive with LUT243 / LUT32_VEC"
+#endif
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_GOOGLE_include_directive : enable
+#ifndef V16_R
+#define V16_R 2
+#endif
+#endif
+#if V16 && V16_R == 2
+#define GRGW 128u      // row groups (4 rows) per workgroup: the workgroup grid is ceil(n_rg / GRGW) in y
+#else
+#define GRGW 256u
+#endif
+#if LUT32_PAIR
+#define SLOTS 2u
+#else
+#define SLOTS 1u
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if V16 && V16_R == 2
+layout(binding = 0) readonly buffer W { uvec2 w[]; };           // IBCH, half chunks of 8 B: lane = (row group, half), rows 2 h, 2 h + 1
+#else
+layout(binding = 0) readonly buffer W { uvec4 w[]; };           // K2-R4, chunks de 16 B
+#endif
+#if V16
+layout(binding = 1) readonly buffer Y { vec4 y4[]; };           // y[col*K + k], 4 floats per element
+#else
+layout(binding = 1) readonly buffer Y { float y[]; };           // y[col*K + k]
+#endif
+#if POLARIS_TAIL
+layout(binding = 2) coherent buffer P { vec4 part4[]; };   // 'coherent': partial stores/loads are glc (L1 bypass) on gfx8
+layout(binding = 3) coherent buffer CNT { uint cnt[]; };   // counters, 64 B apart (index = cnt_base + 16 * WG.y), zero between uses (the last WG resets)
+#if POLARIS_MM
+// F2-MMAT (patch 1016): one output per member (all three bound to the same buffer in GLU mode, where only d0_4 is written); out_m[col*n_rows + row], 4 rows per element
+layout(binding = 4) writeonly buffer D0 { vec4 d0_4[]; };
+layout(binding = 5) writeonly buffer D1 { vec4 d1_4[]; };
+layout(binding = 6) writeonly buffer D2 { vec4 d2_4[]; };
+#else
+layout(binding = 4) writeonly buffer D  { vec4 d4[]; };    // out[col*n_rows + row], 4 rows per element
+layout(binding = 5) readonly  buffer F0 { vec4 f04[]; };   // BIAS0 / BIAS1: may alias D exactly (same lane reads then writes the same element)
+layout(binding = 6) readonly  buffer F1 { vec4 f14[]; };
+#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
+#define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
+#endif
+shared uint s_last;
+#if NUM_COLS > 1
+shared uint s_lastc[NUM_COLS];   // MC2 (patch 1024): per-column 'I am the last WG of (gy, col)' flags
+#endif
+#else
+layout(binding = 2) writeonly buffer P { vec4 part4[]; };
+#endif
+
+#ifndef POLARIS_MM
+#define POLARIS_MM 0
+#endif
+#if POLARIS_MM
+// F1 (docs/arch/fusion-design.md section 3): multi-matrix GEMV. 1D grid; the workgroup picks its member from the table; every member keeps the
+// (bps, n_slices, n_rg) that the single-matrix path would choose, so the per-row sums are bit-identical. W is ONE range of the weight buffer
+// covering all members (off[m].x = member offset in 16 B units), P one range of the partials arena (off[m].y in vec4). Layout = vk_ptq1_x4_mm_push_constants (128 B).
+layout(push_constant) uniform PC {
+    uint nb;        // K / 128
+    uint ibmajor;   // always 2 (IBCH)
+    uint n_mem;     // 1..3
+    uint flags;     // bit 0: GLU (members 0+1 -> SwiGLU in the tail); bit 1: debug, the last WG does not reset its counter (TAIL_NEG=1); other bits reserved for F3
+    uint cnt_base, gy_total, epi_n;
+    float epi_eps, epi_fscale;
+    uint epi_signs_ne, epi_s_off, pad0;
+    uvec4 mem[3];   // {n_rows, bps, n_slices, wg_base}
+    uvec2 off[3];   // {w_off16, p_off4}
+    uvec2 pad1;
+} pc;
+#else
+layout(push_constant) uniform PC {
+    uint nb;        // K / 128
+    uint n_rows;    // N (multiplo de 4)
+    uint bps;       // blocos por fatia (split-K)
+    uint ibmajor;   // layout dos pesos: 0 rg-major (K2-R4); 1 [ib][rg] (so bench); 2 IBCH [ib][ch][rg] (fork, patch 0004)
+#if POLARIS_TAIL
+    uint cnt_base;      // first counter of this call (multiple of 16)
+    uint fusion_flags;  // MAT_VEC_FUSION_FLAGS_BIAS0/1
+    uint dbg_flags;     // bit 0: debug (GGML_VK_POLARIS_TAIL_NEG=1): the last WG does not reset its counter
+    uint pad1;
+#endif
+} pc;
+#endif
+
+const uint MASK = 0x00FF00FFu;
+
+#if V16
+#include "ptq1_0_gemv_v16.glsl"
+#endif
+
+#if V16
+// V16: the tables live in ptq1_0_gemv_v16.glsl
+#elif LUT243
+const uint T243_STRIDE = 244u;                       // 244 = 20 mod 32: the NC tables of a slot start at different banks
+const uint T243_BUF    = 2u * NUM_COLS * T243_STRIDE;  // floats of one buffer: 2 positions x NC columns
+shared float t243[2u * T243_BUF];                    // double buffer: NC=2 7.8 KB, NC=3 11.7 KB, NC=4 15.6 KB
+#elif LUT32_LDS && LUT32_VEC
+// LUT32_VEC=1 (experimental, nao medido): colunas INTERCALADAS na LDS: a entrada j do slot s e um vec2/vec4 com as colunas do grupo (VW floats), de modo que
+// UM ds_read_b64/b128 por tabela serve todas as colunas do grupo (4 leituras por (linha, passo) em vez de 4*CG). Mesma ordem de soma por coluna.
+#if CG <= 2
+#define VW 2u
+#define VT vec2
+#else
+#define VW 4u
+#define VT vec4
+#endif
+shared VT tlv[4 * SLOTS * 48];
+#define WSYNC() { subgroupMemoryBarrierShared(); subgroupBarrier(); }
+#define TAB_PUT(slot, c, h, l) { const uint b_ = wb + uint(slot) * 48u; \
+                                 if (sl < 32u) tlv[b_ + sl][c] = (h); if (sl < 16u) tlv[b_ + 32u + sl][c] = (l); }
+#elif LUT32_LDS
+shared float tl[4 * SLOTS * CG * 48];   // regiao reutilizada por todos os grupos de colunas
+#define WSYNC() { subgroupMemoryBarrierShared(); subgroupBarrier(); }
+#define TAB_PUT(slot, c, h, l) { const uint b_ = wb + (uint(slot) * CG + (c)) * 48u; \
+                                 if (sl < 32u) tl[b_ + sl] = (h); if (sl < 16u) tl[b_ + 32u + sl] = (l); }
+#define LKH(slot, c, h, idx) tl[wb + (uint(slot) * CG + (c)) * 48u + (idx)]
+#define LKL(slot, c, l, idx) tl[wb + (uint(slot) * CG + (c)) * 48u + 32u + (idx)]
+#else
+#define WSYNC()
+#define TAB_PUT(slot, c, h, l)
+#define LKH(slot, c, h, idx) subgroupShuffle((h), (idx))
+#define LKL(slot, c, l, idx) subgroupShuffle((l), (idx))
+#endif
+
+// "globais" por lane (preenchidas em main)
+uint sl, wb;                       // lane na wave (0..63); base da regiao de LDS da wave
+float ch0, ch1, ch2, cl0, cl1;     // digitos centrados (-1,0,1) da entrada j = sl % 27 (3 trits) e sl % 9 (2 trits)
+
+uint el(const uint p, const uint t) {   // elemento (0..127) do trit t do byte da posicao p
+    return p < 16u ? 16u * t + p : (p < 24u ? 80u + 8u * t + (p - 16u) : 120u + 2u * t + (p - 24u));
+}
+
+#if POLARIS_MM
+uint wbase;   // member offset (16 B units) inside the shared W range
+#endif
+#if V16
+#elif POLARIS_MM
+uvec4 ldw(const bool act, const uint ibk, const uint ch, const uint rg, const uint n_rg) {
+    if (!act) return uvec4(0u);
+    return w[wbase + (ibk * 7u + ch) * n_rg + rg];
+}
+#else
+// patch 1062 (GGML_VK_POLARIS_HOIST=1): the POLARIS_TAIL pipelines are only ever dispatched with pc.ibmajor == 2 (IBCH), so the host sets ibch_only and the two
+// other layout branches (rg-major / [ib][rg]: 3 v_mul_lo each per load, 21 per block iteration, dead code in the hot loop) are folded away at pipeline creation.
+layout (constant_id = 0) const bool ibch_only = false;
+uvec4 ldw(const bool act, const uint ibk, const uint ch, const uint rg, const uint n_rg) {
+    if (!act) return uvec4(0u);
+    if (ibch_only) return w[(ibk * 7u + ch) * n_rg + rg];
+    if (pc.ibmajor == 2u) return w[(ibk * 7u + ch) * n_rg + rg];
+    return pc.ibmajor != 0u ? w[(ibk * n_rg + rg) * 7u + ch] : w[(rg * pc.nb + ibk) * 7u + ch];
+}
+#endif
+
+#if V16
+// weights of V16: R = 2 -> the lane reads the two rows (2 h, 2 h + 1) of its row group as one dwordx2 (the result is a uvec4 whose .xy is used); R = 4 -> the whole uvec4. IBCH only.
+uvec4 v16_ldw(const bool act, const uint ibk, const uint ch, const uint rg, const uint n_rg, const uint h) {
+    if (!act) return uvec4(0u);
+#if POLARIS_MM
+    const uint u = wbase + (ibk * 7u + ch) * n_rg + rg;
+#else
+    const uint u = (ibk * 7u + ch) * n_rg + rg;
+#endif
+#if V16_R == 2
+    return uvec4(w[u * 2u + h], 0u, 0u);
+#else
+    return w[u];
+#endif
+}
+#endif
+
+
+#if LUT32_PF && !V16
+// 1145: chunk to load after consuming position q (0..6; position 0 = chunk 6 (qh), position k>0 = chunk k-1) of block ib: PFD positions ahead in the linear sequence
+// (ib, 0..6), (ib+1, 0..6), ... Past the slice (ib+1 >= ib1) it is zero (never reaches memory). q is a constant after the unroll of the caller.
+uvec4 pf_ld(const bool act, const uint ib, const bool more, const uint q, const uint rg, const uint n_rg) {
+    const uint t = q + LUT32_PFD;
+    if (t < 7u) return ldw(act, ib, t - 1u, rg, n_rg);
+    if (!more) return uvec4(0u);
+    const uint u = t - 7u;
+    return ldw(act, ib + 1u, u == 0u ? 6u : u - 1u, rg, n_rg);
+}
+#endif
+
+#if !LUT243 && !V16
+// tabelas da posicao p, coluna col (y uniforme -> SGPR). qs: H = trits 0..2, L = trits 3..4; qh: H = trits 0..1, L = 2..3.
+void build(const uint p, const uint eb, const uint ystr, const uint col, out float tH, out float tL) {
+    const uint yb = col * ystr + eb;
+    if (p < 24u) {
+        tH = fma(ch0, y[yb + el(p, 0u)], fma(ch1, y[yb + el(p, 1u)], ch2 * y[yb + el(p, 2u)]));
+        tL = fma(cl0, y[yb + el(p, 3u)], cl1 * y[yb + el(p, 4u)]);
+    } else {
+        tH = fma(cl0, y[yb + el(p, 0u)], cl1 * y[yb + el(p, 1u)]);
+        tL = fma(cl0, y[yb + el(p, 2u)], cl1 * y[yb + el(p, 3u)]);
+    }
+}
+
+#if LUT32_PAIR
+#if LUT32_VEC
+void do_half(const uint pa, const uint pb, const uvec4 cw, const uint sh, const uint K1, const uint eb, const uint ystr,
+             const vec4 dv, const uint c0, inout vec4 acc[NUM_COLS]) {
+    [[unroll]] for (uint c = 0u; c < CG; ++c) {
+        if (c0 + c < NUM_COLS) {
+            float tH, tL;
+            build(pa, eb, ystr, c0 + c, tH, tL); TAB_PUT(0, c, tH, tL);
+            build(pb, eb, ystr, c0 + c, tH, tL); TAB_PUT(1, c, tH, tL);
+        }
+    }
+    WSYNC();
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const uint x   = (cw[r] >> sh) & MASK;
+        const uint m   = x * K1;
+        const uint iHa = bitfieldExtract(m, 8, 8), iHb = m >> 24;
+        const uint lm  = (m & MASK) * 9u;
+        const uint iLa = bitfieldExtract(lm, 8, 8), iLb = lm >> 24;
+        VT t = tlv[wb + iHa];                 // mesma ordem de soma por coluna: Ha, La, Hb, Lb
+        t += tlv[wb + 32u + iLa];
+        t += tlv[wb + 48u + iHb];
+        t += tlv[wb + 80u + iLb];
+        [[unroll]] for (uint c = 0u; c < CG; ++c)
+            if (c0 + c < NUM_COLS) acc[c0 + c][r] = fma(dv[r], t[c], acc[c0 + c][r]);
+    }
+    WSYNC();
+}
+#else
+// 2 posicoes: pa = byte (sh/8) e pb = byte (sh/8 + 2) da palavra; K1 = 27 (qs) ou 9 (qh). Grupo de colunas c0 .. c0+CG-1 (as >= NUM_COLS nao existem).
+void do_half(const uint pa, const uint pb, const uvec4 cw, const uint sh, const uint K1, const uint eb, const uint ystr,
+             const vec4 dv, const uint c0, inout vec4 acc[NUM_COLS]) {
+    float tHa[CG], tLa[CG], tHb[CG], tLb[CG];
+    [[unroll]] for (uint c = 0u; c < CG; ++c) {
+        if (c0 + c < NUM_COLS) {
+            build(pa, eb, ystr, c0 + c, tHa[c], tLa[c]);
+            build(pb, eb, ystr, c0 + c, tHb[c], tLb[c]);
+            TAB_PUT(0, c, tHa[c], tLa[c]); TAB_PUT(1, c, tHb[c], tLb[c]);
+        }
+    }
+    WSYNC();
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const uint x   = (cw[r] >> sh) & MASK;
+        const uint m   = x * K1;                                 // v_mul_u32_u24: 2 bytes
+        const uint iHa = bitfieldExtract(m, 8, 8), iHb = m >> 24;
+        const uint lm  = (m & MASK) * 9u;
+        const uint iLa = bitfieldExtract(lm, 8, 8), iLb = lm >> 24;
+        [[unroll]] for (uint c = 0u; c < CG; ++c) {
+            if (c0 + c < NUM_COLS) {
+                float a = acc[c0 + c][r];
+                float t = LKH(0, c, tHa[c], iHa);     // soma das 4 entradas (3 adds) e 1 fma: mesmo no de ops que 4 fma, menos arredondamentos
+                t += LKL(0, c, tLa[c], iLa);
+                t += LKH(1, c, tHb[c], iHb);
+                t += LKL(1, c, tLb[c], iLb);
+                acc[c0 + c][r] = fma(dv[r], t, a);
+            }
+        }
+    }
+    WSYNC();   // fim das leituras: o proximo grupo (ou posicao) pode reescrever a regiao da LDS
+}
+#endif
+// todos os grupos de colunas para os mesmos pesos (cw ja em registro)
+void half_all(const uint pa, const uint pb, const uvec4 cw, const uint sh, const uint K1, const uint eb, const uint ystr,
+              const vec4 dv, inout vec4 acc[NUM_COLS]) {
+    do_half(pa, pb, cw, sh, K1, eb, ystr, dv, 0u, acc);
+#if NUM_COLS > 1 * CG
+    do_half(pa, pb, cw, sh, K1, eb, ystr, dv, 1u * CG, acc);
+#endif
+#if NUM_COLS > 2 * CG
+    do_half(pa, pb, cw, sh, K1, eb, ystr, dv, 2u * CG, acc);
+#endif
+#if NUM_COLS > 3 * CG
+    do_half(pa, pb, cw, sh, K1, eb, ystr, dv, 3u * CG, acc);
+#endif
+}
+#else
+// 1 posicao p, byte em bit `bit` da palavra
+void do_pos(const uint p, const uvec4 cw, const uint bit, const uint K1, const uint eb, const uint ystr, const vec4 dv, const uint c0, inout vec4 acc[NUM_COLS]) {
+    float tH[CG], tL[CG];
+    [[unroll]] for (uint c = 0u; c < CG; ++c) {
+        if (c0 + c < NUM_COLS) { build(p, eb, ystr, c0 + c, tH[c], tL[c]); TAB_PUT(0, c, tH[c], tL[c]); }
+    }
+    WSYNC();
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const uint b  = bitfieldExtract(cw[r], int(bit), 8);
+        const uint m  = b * K1;
+        const uint iH = m >> 8;
+        const uint iL = ((m & 255u) * 9u) >> 8;
+        [[unroll]] for (uint c = 0u; c < CG; ++c) {
+            if (c0 + c < NUM_COLS) {
+                float a = acc[c0 + c][r];
+                const float t = LKH(0, c, tH[c], iH) + LKL(0, c, tL[c], iL);
+                acc[c0 + c][r] = fma(dv[r], t, a);
+            }
+        }
+    }
+    WSYNC();
+}
+void pos_all(const uint p, const uvec4 cw, const uint bit, const uint K1, const uint eb, const uint ystr, const vec4 dv, inout vec4 acc[NUM_COLS]) {
+    do_pos(p, cw, bit, K1, eb, ystr, dv, 0u, acc);
+#if NUM_COLS > 1 * CG
+    do_pos(p, cw, bit, K1, eb, ystr, dv, 1u * CG, acc);
+#endif
+#if NUM_COLS > 2 * CG
+    do_pos(p, cw, bit, K1, eb, ystr, dv, 2u * CG, acc);
+#endif
+#if NUM_COLS > 3 * CG
+    do_pos(p, cw, bit, K1, eb, ystr, dv, 3u * CG, acc);
+#endif
+}
+#endif
+
+#endif   // !LUT243 && !V16
+
+#if LUT243
+// ---- MC1: workgroup-shared 243-entry tables ----------------------------------------------------------------------------------------------------------------------
+// Entry j of the table of position p / column c = sum_i (dig_i(j) - 1) * y[c][el(p,i)], dig = base-3 digits of j, MSD first (j = floor(243 b / 256) is the byte's trit-index, exact:
+// (243 b) >> 8 == 9 * ((27 b) >> 8) + ((9 * ((27 b) & 255)) >> 8)). qh (4 trits): j < 81, digits = d1..d4 of the 5-digit expansion, index (81 b) >> 8. Fixed chain i = 0..4 (qh 0..3).
+float dg0, dg1, dg2, dg3, dg4;       // centred digits (-1,0,1) of the entry j = lane (0 for lanes >= 243)
+void build243(const uint pa, const uint pb, const uint eb, const uint ystr, const uint bo, const bool qh) {
+    const uint lane = gl_LocalInvocationID.x;
+    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+        [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+            const uint p  = s == 0u ? pa : pb;
+            const uint yb = c * ystr + eb;
+            float v;
+            if (qh) {
+                v = dg1 * y[yb + el(p, 0u)];
+                v = fma(dg2, y[yb + el(p, 1u)], v);
+                v = fma(dg3, y[yb + el(p, 2u)], v);
+                v = fma(dg4, y[yb + el(p, 3u)], v);
+            } else {
+                v = dg0 * y[yb + el(p, 0u)];
+                v = fma(dg1, y[yb + el(p, 1u)], v);
+                v = fma(dg2, y[yb + el(p, 2u)], v);
+                v = fma(dg3, y[yb + el(p, 3u)], v);
+                v = fma(dg4, y[yb + el(p, 4u)], v);
+            }
+            if (lane < 243u) t243[bo + (s * NUM_COLS + c) * T243_STRIDE + lane] = v;
+        }
+    }
+}
+
+// one step = 2 positions (pa, pb) = bytes sh/8 and sh/8 + 2 of the weight word; K1 = 243 (qs) or 81 (qh); consumes the tables in buffer `bsel`, builds the next step's into the other buffer
+// (nxt = false: nothing to build), flips `bsel`. ONE barrier per step: it publishes the tables built during the previous step and guarantees every wave is done reading the buffer we now overwrite.
+void step243(const uvec4 cw, const uint sh, const uint K1, const vec4 dv, const bool nxt, const uint na, const uint nb_, const uint neb, const bool nqh, const uint ystr,
+             inout uint bsel, inout vec4 acc[NUM_COLS]) {
+    memoryBarrierShared();
+    barrier();
+    const uint ro = bsel * T243_BUF, wo = (bsel ^ 1u) * T243_BUF;
+    if (nxt) build243(na, nb_, neb, ystr, wo, nqh);
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const uint x  = (cw[r] >> sh) & MASK;
+        const uint m  = x * K1;                                  // v_mul_u32_u24: 2 bytes in 16-bit fields (255 * 243 < 65536: no overlap)
+        const uint iA = bitfieldExtract(m, 8, 8), iB = m >> 24;
+        [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+            const float t = t243[ro + c * T243_STRIDE + iA] + t243[ro + (NUM_COLS + c) * T243_STRIDE + iB];
+            acc[c][r] = fma(dv[r], t, acc[c][r]);
+        }
+    }
+    bsel ^= 1u;
+}
+#endif
+
+#if POLARIS_TAIL && POLARIS_MM
+// sum of the n_slices partials of 4 rows of column c, slice order 0..ns-1 (same chain as ptq1_0_x4_reduce_mm.comp)
+vec4 mm_tail_sum(const uint poff, const uint ns, const uint c, const uint n_rg, const uint rg) {
+    const uint pb = poff + c * ns * n_rg + rg;
+    vec4 s = vec4(0.0);
+    uint i = 0u;
+    for (; i + 4u <= ns; i += 4u) {
+        const vec4 p0 = part4[pb + (i + 0u) * n_rg];
+        const vec4 p1 = part4[pb + (i + 1u) * n_rg];
+        const vec4 p2 = part4[pb + (i + 2u) * n_rg];
+        const vec4 p3 = part4[pb + (i + 3u) * n_rg];
+        s += p0; s += p1; s += p2; s += p3;
+    }
+    for (; i < ns; ++i) s += part4[pb + i * n_rg];
+    return s;
+}
+#endif
+
+#if POLARIS_TAILLITE
+// 1148: same chain as the serial tail (s = 0; s += p[0]; ...; s += p[ns-1], component-wise), partials read in batches of 8 (all loads of a batch before its adds; batch 6, see TAILLITE_B) and
+// the partial of the slice this WG just computed (own_i) taken from the register file (identical bits to what it stored). own_i = NO_OWN: no substitution.
+const uint NO_OWN = 0xFFFFFFFFu;
+vec4 tail_sum_lite(const uint pb, const uint ns, const uint n_rg, const uint own_i, const vec4 own) {
+    vec4 s = vec4(0.0);
+    uint i = 0u;
+#if TAILLITE_B > 4
+    for (; i + uint(TAILLITE_B) <= ns; i += uint(TAILLITE_B)) {
+        vec4 p[TAILLITE_B];
+        [[unroll]] for (uint k = 0u; k < uint(TAILLITE_B); ++k) p[k] = part4[pb + (i + k) * n_rg];
+        [[unroll]] for (uint k = 0u; k < uint(TAILLITE_B); ++k) s += (i + k == own_i) ? own : p[k];
+    }
+#endif
+    for (; i + 4u <= ns; i += 4u) {
+        vec4 p[4];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) p[k] = part4[pb + (i + k) * n_rg];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) s += (i + k == own_i) ? own : p[k];
+    }
+    for (; i < ns; ++i) s += (i == own_i) ? own : part4[pb + i * n_rg];
+    return s;
+}
+#if POLARIS_MM
+// GLU: the two sums (gate pbg, up pbu; same ns) with interleaved loads, batches of 4+4
+void tail_sum2_lite(const uint pbg, const uint pbu, const uint ns, const uint n_rg, const uint own_g, const uint own_u, const vec4 own, out vec4 sg, out vec4 su) {
+    sg = vec4(0.0); su = vec4(0.0);
+    uint i = 0u;
+    for (; i + uint(TAILLITE_G) <= ns; i += uint(TAILLITE_G)) {
+        vec4 pg[TAILLITE_G]; vec4 pu[TAILLITE_G];
+        [[unroll]] for (uint k = 0u; k < uint(TAILLITE_G); ++k) { pg[k] = part4[pbg + (i + k) * n_rg]; pu[k] = part4[pbu + (i + k) * n_rg]; }
+        [[unroll]] for (uint k = 0u; k < uint(TAILLITE_G); ++k) { sg += (i + k == own_g) ? own : pg[k]; su += (i + k == own_u) ? own : pu[k]; }
+    }
+    for (; i < ns; ++i) {
+        const vec4 pg = part4[pbg + i * n_rg]; const vec4 pu = part4[pbu + i * n_rg];
+        sg += (i == own_g) ? own : pg; su += (i == own_u) ? own : pu;
+    }
+}
+#endif
+#endif
+
+void main() {
+    const uint lane  = gl_LocalInvocationID.x;
+#if POLARIS_MM
+    const uint L = gl_WorkGroupID.x;
+    uint m = 0u;
+    if (pc.n_mem > 1u && L >= pc.mem[1].w) m = 1u;       // scalar compares: m is wave-uniform
+    if (pc.n_mem > 2u && L >= pc.mem[2].w) m = 2u;
+    const uvec4 ms    = pc.mem[m];
+    const uint local  = L - ms.w;
+    const uint gy     = local / ms.z;                    // slice varies fastest (same order as the single-matrix grid)
+    const uint slice  = local - gy * ms.z;
+    const uint n_rg   = ms.x >> 2u;
+    const uint v16_gy = gy;
+    const uint rg     = gy * GRGW + lane;
+    const bool act    = lane < GRGW && rg < n_rg;
+    const uint ystr   = pc.nb * 128u;
+    const uint ib0    = slice * ms.y;
+    const uint ib1    = min(pc.nb, ib0 + ms.y);
+    wbase = pc.off[m].x;
+#else
+    const uint slice = gl_WorkGroupID.x;
+    const uint n_rg  = pc.n_rows >> 2u;
+    const uint v16_gy = gl_WorkGroupID.y;
+    const uint rg    = gl_WorkGroupID.y * GRGW + lane;
+    const bool act   = lane < GRGW && rg < n_rg;   // V16 R=2: lanes >= 128 only help to compute (epilogue lanes: 0..127)
+    const uint ystr  = pc.nb * 128u;
+    const uint ib0   = slice * pc.bps;
+    const uint ib1   = min(pc.nb, ib0 + pc.bps);
+#endif
+
+#if V16
+    // V16: no per-wave tables
+#elif LUT243
+    {
+        const uint j = gl_LocalInvocationID.x < 243u ? gl_LocalInvocationID.x : 121u;   // 121 = 11111 base 3: all digits 0 after centring (unused lanes)
+        dg0 = float(j / 81u) - 1.0; dg1 = float((j / 27u) % 3u) - 1.0; dg2 = float((j / 9u) % 3u) - 1.0; dg3 = float((j / 3u) % 3u) - 1.0; dg4 = float(j % 3u) - 1.0;
+    }
+    uint bsel = 0u;
+#else
+    sl = gl_SubgroupInvocationID;
+    
+#if LUT32_VEC
+    wb = gl_SubgroupID * (SLOTS * 48u);
+#else
+    wb = gl_SubgroupID * (SLOTS * CG * 48u);
+#endif
+    {
+        const uint jH = sl % 27u, jL = sl % 9u;
+        ch0 = float(jH / 9u) - 1.0; ch1 = float((jH / 3u) % 3u) - 1.0; ch2 = float(jH % 3u) - 1.0;
+        cl0 = float(jL / 3u) - 1.0; cl1 = float(jL % 3u) - 1.0;
+    }
+#endif   // LUT243
+
+#if V16
+    // ---- V16 main loop (ptq1_0_gemv_v16.glsl): lane -> weight row group; 2 lanes per group (rows 2 h, 2 h + 1) when V16_R = 2
+    const uint v16_h   = lane & 1u;
+    const uint rgw     = v16_gy * GRGW + (V16_R == 2 ? (lane >> 1u) : lane);
+    const bool actw    = rgw < n_rg;
+    const uint v16_wv  = subgroupBroadcastFirst(lane >> 6u);   // wave index in the WG, forced uniform
+    const uint nblk    = ib1 - ib0;                            // >= 1 (n_slices = ceil(nb / bps))
+    uint  v16_ac[V16_NPAIR][V16_R];
+    float v16_af[NUM_COLS][V16_R];
+    [[unroll]] for (uint g = 0u; g < V16_NPAIR; ++g) [[unroll]] for (uint r = 0u; r < V16_R; ++r) v16_ac[g][r] = 0u;
+    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) [[unroll]] for (uint r = 0u; r < V16_R; ++r) v16_af[c][r] = 0.0;
+    // prologue (pipeline iterations -3, -2, -1: Q1(0) | Q2(0) Q1(1) | B(0) Q2(1) Q1(2)); the elected wave of block x is x & 3
+    if (v16_wv == (ib0 & 3u)) v16_q1(0u, ib0, ystr);
+    memoryBarrierShared(); barrier();
+    if (v16_wv == (ib0 & 3u)) v16_q2(0u, 0u, ib0, ystr);
+    if (nblk > 1u && v16_wv == ((ib0 + 1u) & 3u)) v16_q1(1u, ib0 + 1u, ystr);
+    memoryBarrierShared(); barrier();
+    v16_build(0u, 0u);
+    if (nblk > 1u && v16_wv == ((ib0 + 1u) & 3u)) v16_q2(1u, 1u, ib0 + 1u, ystr);
+    if (nblk > 2u && v16_wv == ((ib0 + 2u) & 3u)) v16_q1(0u, ib0 + 2u, ystr);
+    memoryBarrierShared(); barrier();
+    uvec4 nx = v16_ldw(actw, ib0, 6u, rgw, n_rg, v16_h);
+    for (uint j = 0u; j < nblk; ++j) {
+        const uint ib = ib0 + j;
+        const bool more = j + 1u < nblk;
+        const uint par = j & 1u, slot = j & 3u, tb = par * V16_TBUF;
+        // B(j + 1), Q2(j + 2), Q1(j + 3): the next blocks of the pipeline (uniform branches)
+        if (more) v16_build(par ^ 1u, par ^ 1u);
+        if (j + 2u < nblk && v16_wv == ((ib + 2u) & 3u)) v16_q2(par, (j + 2u) & 3u, ib + 2u, ystr);
+        if (j + 3u < nblk && v16_wv == ((ib + 3u) & 3u)) v16_q1((j + 3u) & 1u, ib + 3u, ystr);
+        // C(j): qh word first only for the scale; its bytes are consumed after the unit 0 flush (F2) so that unit 1 = bytes 12..25
+        const uvec4 cz = nx;
+        nx = v16_ldw(actw, ib, 0u, rgw, n_rg, v16_h);
+        float dr[V16_R];
+        [[unroll]] for (uint r = 0u; r < V16_R; ++r) dr[r] = unpackHalf2x16(((cz[r] >> 8u) & 0xFFu) | ((cz[r] >> 16u) & 0xFF00u)).x;
+        [[unroll]] for (uint ch = 0u; ch < 6u; ++ch) {
+            const uvec4 cur = nx;
+            if (ch < 5u) nx = v16_ldw(actw, ib, ch + 1u, rgw, n_rg, v16_h);
+            else nx = more ? v16_ldw(actw, ib + 1u, 6u, rgw, n_rg, v16_h) : uvec4(0u);
+            v16_step(cur, 0u, 4u * ch + 0u, 4u * ch + 2u, 27u, tb, v16_ac);
+            v16_step(cur, 8u, 4u * ch + 1u, 4u * ch + 3u, 27u, tb, v16_ac);
+            if (ch == 2u) {
+#if FLUSHU == 2
+                v16_flush(slot, dr, v16_ac, v16_af);                                    // unit 0 = bytes 0..11
+#endif
+                v16_step(cz, 0u, 24u, 25u, 9u, tb, v16_ac);                              // qh: bytes 0 and 2 of the word (unit 1)
+            }
+        }
+        v16_flush(slot, dr, v16_ac, v16_af);                                            // last unit
+        memoryBarrierShared();
+        barrier();
+    }
+    vec4 acc[NUM_COLS];
+#if V16_R == 2
+    // the epilogue wants 4 rows per lane (lanes 0 .. 127 = row groups): exchange through the (idle) tables. xch float index = (c * 128 + row group) * 4 + 2 h + r
+    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) [[unroll]] for (uint r = 0u; r < 2u; ++r) v16_x_put((c * 128u + (lane >> 1u)) * 4u + 2u * v16_h + r, v16_af[c][r]);
+    memoryBarrierShared();
+    barrier();
+    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+        const uint f0 = (c * 128u + (lane & 127u)) * 4u;
+        acc[c] = vec4(v16_x_get(f0), v16_x_get(f0 + 1u), v16_x_get(f0 + 2u), v16_x_get(f0 + 3u));
+    }
+#else
+    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) acc[c] = vec4(v16_af[c][0], v16_af[c][1], v16_af[c][2], v16_af[c][3]);
+#endif
+#else
+    vec4 acc[NUM_COLS];
+    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) acc[c] = vec4(0.0);
+
+    uvec4 nx[LUT32_PFD];
+    [[unroll]] for (uint i = 0u; i < LUT32_PFD; ++i) nx[i] = uvec4(0u);
+#if LUT32_PF
+    if (ib0 < ib1) {
+        [[unroll]] for (uint i = 0u; i < LUT32_PFD; ++i) nx[i] = ldw(act, ib0, i == 0u ? 6u : i - 1u, rg, n_rg);   // positions 0..PFD-1 of the first block
+    }
+#endif
+#if LUT243
+    if (ib0 < ib1) build243(24u, 25u, ib0 * 128u, ystr, 0u, true);   // tables of the first step; published by the barrier at the top of step243
+#endif
+    for (uint ib = ib0; ib < ib1; ++ib) {
+        const uint eb = ib * 128u;
+        const uint ibn = ib + 1u;
+        const bool more = ibn < ib1;
+#if LUT32_PF
+        uvec4 cur = nx[0];
+        {
+            const uvec4 nl = pf_ld(act, ib, more, 0u, rg, n_rg);
+            [[unroll]] for (uint i = 0u; i + 1u < LUT32_PFD; ++i) nx[i] = nx[i + 1u];
+            nx[LUT32_PFD - 1u] = nl;
+        }
+#else
+        uvec4 cur = ldw(act, ib, 6u, rg, n_rg);
+#endif
+        vec4 dv;
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uint wd = cur[r];
+            dv[r] = unpackHalf2x16(((wd >> 8u) & 0xFFu) | ((wd >> 16u) & 0xFF00u)).x;   // d: bytes 1 e 3
+        }
+#if LUT243
+        step243(cur, 0u, 81u, dv, true, 0u, 2u, eb, false, ystr, bsel, acc);               // qh (24, 25) -> builds (0, 2) of chunk 0
+#elif LUT32_PAIR
+        half_all(24u, 25u, cur, 0u, 9u, eb, ystr, dv, acc);                               // qh: bytes 0 e 2
+#else
+        pos_all(24u, cur, 0u, 9u, eb, ystr, dv, acc);
+        pos_all(25u, cur, 16u, 9u, eb, ystr, dv, acc);
+#endif
+        [[unroll]] for (uint ch = 0u; ch < 6u; ++ch) {
+#if LUT32_PF
+            cur = nx[0];
+            {
+                const uvec4 nl = pf_ld(act, ib, more, ch + 1u, rg, n_rg);
+                [[unroll]] for (uint i = 0u; i + 1u < LUT32_PFD; ++i) nx[i] = nx[i + 1u];
+                nx[LUT32_PFD - 1u] = nl;
+            }
+#else
+            cur = ldw(act, ib, ch, rg, n_rg);
+#endif
+#if LUT243
+            step243(cur, 0u, 243u, dv, true, 4u * ch + 1u, 4u * ch + 3u, eb, false, ystr, bsel, acc);
+            if (ch < 5u) step243(cur, 8u, 243u, dv, true, 4u * ch + 4u, 4u * ch + 6u, eb, false, ystr, bsel, acc);
+            else         step243(cur, 8u, 243u, dv, more, 24u, 25u, eb + 128u, true, ystr, bsel, acc);   // last step of the block: build the next block's qh step (if any)
+#elif LUT32_PAIR
+            half_all(4u * ch + 0u, 4u * ch + 2u, cur, 0u, 27u, eb, ystr, dv, acc);
+            half_all(4u * ch + 1u, 4u * ch + 3u, cur, 8u, 27u, eb, ystr, dv, acc);
+#else
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) pos_all(4u * ch + k, cur, 8u * k, 27u, eb, ystr, dv, acc);
+#endif
+        }
+    }
+
+#endif   // V16
+
+    if (act) {
+        [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c)
+#if POLARIS_MM
+            part4[pc.off[m].y + (c * ms.z + slice) * n_rg + rg] = acc[c];   // n_slices of THIS member (not gl_NumWorkGroups.x)
+#elif PART_COLMAJOR
+            part4[(c * gl_NumWorkGroups.x + slice) * n_rg + rg] = acc[c];
+#else
+            part4[(slice * NUM_COLS + c) * n_rg + rg] = acc[c];
+#endif
+    }
+
+#if POLARIS_TAIL
+    // [T1] release: every invocation orders ITS partial stores, the barrier joins the workgroup. (No early return before this point: every WG counts exactly once.)
+    memoryBarrierBuffer();
+    barrier();
+#if NUM_COLS > 1
+    // MC2 (patch 1024, GGML_VK_POLARIS_TAIL_PERCOL=1): one counter per (WG.y, column) = cnt_base + 16 * (WG.y * NUM_COLS + c). Lane c of the WG announces the arrival for column c;
+    // the last WG of (gy, c) sums ONLY the n_slices partials of column c (same chain, same order as the serial loop below => bit-exact). Invocation 0 no longer serialises NC columns.
+#if POLARIS_MM
+    const bool percol = (pc.flags & 4u) != 0u;
+#else
+    const bool percol = (pc.dbg_flags & 2u) != 0u;
+#endif
+    if (percol) {
+        if (gl_LocalInvocationIndex < NUM_COLS) {
+            const uint c = gl_LocalInvocationIndex;
+#if POLARIS_MM
+            const bool glu_t = (pc.flags & 1u) != 0u;
+            uint cb = 0u;
+            if (!glu_t) {
+                if (m >= 1u) cb += ((pc.mem[0].x >> 2u) + (GRGW - 1u)) / GRGW;
+                if (m >= 2u) cb += ((pc.mem[1].x >> 2u) + (GRGW - 1u)) / GRGW;
+            }
+            const uint ci     = pc.cnt_base + 16u * ((cb + gy) * NUM_COLS + c);
+            const uint target = glu_t ? (pc.mem[0].z + pc.mem[1].z) : ms.z;
+            const uint old    = atomicAdd(cnt[ci], 1u);
+            const bool last   = (old == target - 1u);
+            if (last && (pc.flags & 2u) == 0u) atomicExchange(cnt[ci], 0u);
+#else
+            const uint ci   = pc.cnt_base + 16u * (gl_WorkGroupID.y * NUM_COLS + c);
+            const uint old  = atomicAdd(cnt[ci], 1u);
+            const bool last = (old == gl_NumWorkGroups.x - 1u);
+            if (last && (pc.dbg_flags & 1u) == 0u) atomicExchange(cnt[ci], 0u);
+#endif
+            s_lastc[c] = last ? 1u : 0u;
+        }
+        memoryBarrierShared();
+        barrier();
+#if POLARIS_TAILLITE
+        {   // 1148: the acquire only in WGs that are the last of some column (uniform in the WG)
+            bool anyl = false;
+            [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) anyl = anyl || (s_lastc[c] != 0u);
+            if (anyl) memoryBarrierBuffer();
+        }
+#else
+        memoryBarrierBuffer();   // [T3] acquire (every WG; cheap: L1 invalidate)
+#endif
+        if (act) {
+#if POLARIS_TAILLITE
+            [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+#else
+            for (uint c = 0u; c < NUM_COLS; ++c) {
+#endif
+                if (s_lastc[c] == 0u) continue;    // uniform in the WG
+#if POLARIS_MM
+                const bool glu_t = (pc.flags & 1u) != 0u;
+                const uint ns = ms.z;
+                const uint o4 = c * n_rg + rg;
+#if POLARIS_TAILLITE
+                if (glu_t) {
+                    vec4 sg, su;
+                    tail_sum2_lite(pc.off[0].y + c * ns * n_rg + rg, pc.off[1].y + c * ns * n_rg + rg, ns, n_rg, m == 0u ? slice : NO_OWN, m == 1u ? slice : NO_OWN, acc[c], sg, su);
+                    d0_4[o4] = sg / (vec4(1.0) + exp(-sg)) * su;
+                } else {
+                    const vec4 s = tail_sum_lite(pc.off[m].y + c * ns * n_rg + rg, ns, n_rg, slice, acc[c]);
+                    if (m == 0u) d0_4[o4] = s; else if (m == 1u) d1_4[o4] = s; else d2_4[o4] = s;
+                }
+#else
+                if (glu_t) {
+                    const vec4 sg = mm_tail_sum(pc.off[0].y, ns, c, n_rg, rg);
+                    const vec4 su = mm_tail_sum(pc.off[1].y, ns, c, n_rg, rg);
+                    d0_4[o4] = sg / (vec4(1.0) + exp(-sg)) * su;
+                } else {
+                    const vec4 s = mm_tail_sum(pc.off[m].y, ns, c, n_rg, rg);
+                    if (m == 0u) d0_4[o4] = s; else if (m == 1u) d1_4[o4] = s; else d2_4[o4] = s;
+                }
+#endif
+#else
+                const uint ns = gl_NumWorkGroups.x;
+                const uint pb = c * ns * n_rg + rg;
+#if POLARIS_TAILLITE
+                vec4 s = tail_sum_lite(pb, ns, n_rg, slice, acc[c]);
+#else
+                vec4 s = vec4(0.0);
+                uint i = 0u;
+                for (; i + 4u <= ns; i += 4u) {
+                    const vec4 p0 = part4[pb + (i + 0u) * n_rg];
+                    const vec4 p1 = part4[pb + (i + 1u) * n_rg];
+                    const vec4 p2 = part4[pb + (i + 2u) * n_rg];
+                    const vec4 p3 = part4[pb + (i + 3u) * n_rg];
+                    s += p0; s += p1; s += p2; s += p3;
+                }
+                for (; i < ns; ++i) s += part4[pb + i * n_rg];
+#endif
+                const uint o4 = c * n_rg + rg;
+                if ((pc.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0u) s += f04[o4];
+                if ((pc.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0u) s += f14[o4];
+                d4[o4] = s;
+#endif
+            }
+        }
+        return;
+    }
+#endif
+    // [T2] arrival (invocation 0 only). target = number of WGs of this WG.y = n_slices; the last arrival resets the counter for the next use.
+    if (gl_LocalInvocationIndex == 0u) {
+#if POLARIS_MM
+        // one counter per (member, gy); in GLU mode members 0 and 1 share the counter of their gy (the last of the n_slices0 + n_slices1 WGs reduces both)
+        const bool glu_t = (pc.flags & 1u) != 0u;
+        uint cb = 0u;
+        if (!glu_t) {
+            if (m >= 1u) cb += ((pc.mem[0].x >> 2u) + (GRGW - 1u)) / GRGW;
+            if (m >= 2u) cb += ((pc.mem[1].x >> 2u) + (GRGW - 1u)) / GRGW;
+        }
+        const uint ci     = pc.cnt_base + 16u * (cb + gy);
+        const uint target = glu_t ? (pc.mem[0].z + pc.mem[1].z) : ms.z;
+        const uint old    = atomicAdd(cnt[ci], 1u);
+        const bool last   = (old == target - 1u);
+        if (last && (pc.flags & 2u) == 0u) atomicExchange(cnt[ci], 0u);
+#else
+        const uint ci   = pc.cnt_base + 16u * gl_WorkGroupID.y;
+        const uint old  = atomicAdd(cnt[ci], 1u);
+        const bool last = (old == gl_NumWorkGroups.x - 1u);
+        if (last && (pc.dbg_flags & 1u) == 0u) atomicExchange(cnt[ci], 0u);
+#endif
+        s_last = last ? 1u : 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (s_last == 0u) return;     // uniform in the WG
+    // [T3] acquire: this CU's L1 may hold stale lines of the partials (previous token)
+    memoryBarrierBuffer();
+#if POLARIS_MM
+    // [T4] tail (F2-MMAT): same chain as ptq1_0_x4_reduce_mm.comp (s = 0; s += part[i] in slice order, 4 rows at once component-wise); GLU: out0 = sg / (1 + exp(-sg)) * su (swiglu.comp)
+    if (act) {
+        const bool glu_t = (pc.flags & 1u) != 0u;
+        const uint ns = ms.z;   // GLU: members 0 and 1 have the same n_slices
+#if POLARIS_TAILLITE
+        [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+            const uint o4 = c * n_rg + rg;
+            if (glu_t) {
+                vec4 sg, su;
+                tail_sum2_lite(pc.off[0].y + c * ns * n_rg + rg, pc.off[1].y + c * ns * n_rg + rg, ns, n_rg, m == 0u ? slice : NO_OWN, m == 1u ? slice : NO_OWN, acc[c], sg, su);
+                d0_4[o4] = sg / (vec4(1.0) + exp(-sg)) * su;
+            } else {
+                const vec4 s = tail_sum_lite(pc.off[m].y + c * ns * n_rg + rg, ns, n_rg, slice, acc[c]);
+                if (m == 0u) d0_4[o4] = s; else if (m == 1u) d1_4[o4] = s; else d2_4[o4] = s;
+            }
+        }
+#else
+        for (uint c = 0u; c < NUM_COLS; ++c) {
+            const uint o4 = c * n_rg + rg;
+            if (glu_t) {
+                const vec4 sg = mm_tail_sum(pc.off[0].y, ns, c, n_rg, rg);
+                const vec4 su = mm_tail_sum(pc.off[1].y, ns, c, n_rg, rg);
+                d0_4[o4] = sg / (vec4(1.0) + exp(-sg)) * su;
+            } else {
+                const vec4 s = mm_tail_sum(pc.off[m].y, ns, c, n_rg, rg);
+                if (m == 0u) d0_4[o4] = s; else if (m == 1u) d1_4[o4] = s; else d2_4[o4] = s;
+            }
+        }
+#endif
+    }
+#else
+    // [T4] tail: same order as ptq1_0_x4_reduce.comp: s = 0; s += part[i] for i = 0..ns-1; s += f0; s += f1; out = s (4 rows at once, component-wise)
+    if (act) {
+        const uint ns = gl_NumWorkGroups.x;
+#if POLARIS_TAILLITE
+        [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+            const uint pb = c * ns * n_rg + rg;
+            vec4 s = tail_sum_lite(pb, ns, n_rg, slice, acc[c]);
+#else
+        for (uint c = 0u; c < NUM_COLS; ++c) {
+            const uint pb = c * ns * n_rg + rg;
+            vec4 s = vec4(0.0);
+            uint i = 0u;
+            for (; i + 4u <= ns; i += 4u) {
+                const vec4 p0 = part4[pb + (i + 0u) * n_rg];
+                const vec4 p1 = part4[pb + (i + 1u) * n_rg];
+                const vec4 p2 = part4[pb + (i + 2u) * n_rg];
+                const vec4 p3 = part4[pb + (i + 3u) * n_rg];
+                s += p0; s += p1; s += p2; s += p3;
+            }
+            for (; i < ns; ++i) s += part4[pb + i * n_rg];
+#endif
+            const uint o4 = c * n_rg + rg;
+            if ((pc.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0u) s += f04[o4];
+            if ((pc.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0u) s += f14[o4];
+            d4[o4] = s;
+        }
+    }
+#endif   // POLARIS_MM
+#endif   // POLARIS_TAIL
+}

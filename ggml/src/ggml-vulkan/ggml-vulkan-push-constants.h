@@ -167,6 +167,38 @@ struct vk_op_fwht_signed_push_constants {
     float scale;
 };
 
+struct vk_op_rfw_push_constants {   // Polaris F-1 RFW (rfw_signed_w256.comp)
+    uint32_t ncols;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t s_off;
+    uint32_t y_off;
+    uint32_t d_off;
+    uint32_t write_y;
+    float eps;
+    float scale;
+    float zero;   // always 0.0f: the shader's opaque zero
+};
+
+// Polaris F-2 GDN-OUT (patch 1034)
+struct vk_op_gdnout_push_constants {
+    uint32_t n_tok;
+    uint32_t nblk;
+    uint32_t nk;
+    uint32_t rep;
+    uint32_t x_off;
+    uint32_t x_s1;
+    uint32_t x_s2;
+    uint32_t w_off;
+    uint32_t z_off;
+    uint32_t z_s2;
+    uint32_t s_off;
+    uint32_t d_off;
+    uint32_t ncols;
+    float eps;
+    float scale;
+};
+
 struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_tokens;
 
@@ -714,6 +746,35 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t neq1, rq3;
     float scale;
     uint32_t K;
+    // Polaris in-place variant only (floats / ints relative to the binding start; zero otherwise)
+    uint32_t ip_in_off, ip_out_off, ip_row_stride, ip_idx_off;
+    uint32_t ip_slot_stride;  // floats between the cache rows of two snapshot slots (K > 1), 0 when K == 1
+};
+
+// Polaris F-3 GDN-CONV v2 (patch 1035). *_off are in floats (ints for idx_off) from the start of the binding (descriptor misalignment)
+struct vk_op_gdnconv_push_constants {
+    uint32_t out_rel[4];   // per slot k < K: float offset (from the start of the cache binding, misalignment included) of the row the slot is written to
+    uint32_t s_idx[4];     // per slot k < K: first element of the 3-float window inside [s0 s1 s2 x0 x1 x2 x3]
+    uint32_t n_t;          // tokens (1..4)
+    uint32_t K;            // slots written (1..4)
+    uint32_t conv_ch;
+    uint32_t qk_ch;        // q + k channels (a multiple of 128)
+    uint32_t row_stride;   // floats between two cache rows
+    uint32_t w_stride;     // floats between two channels of the conv weights
+    uint32_t x_s0, x_s1;   // qkv input strides (floats) for (token, channel)
+    uint32_t v_t_stride;   // floats between two tokens of the SILU output
+    uint32_t l2_t_stride;  // floats between two tokens of the L2 output
+    uint32_t x_off, w_off, cache_off, idx_off, v_off, l2_off;
+    float eps;
+};
+
+static_assert(sizeof(vk_op_gdnconv_push_constants) <= 128);
+
+// Polaris F-4 (patch 1036): the GDN push constants + the misalignment (floats) of the dt_bias and A bindings
+struct vk_op_gdn_raw_push_constants {
+    vk_op_gated_delta_net_push_constants base;
+    uint32_t raw_dt_off;
+    uint32_t raw_a_off;
 };
 
 struct vk_op_ssm_scan_push_constants {
@@ -882,6 +943,24 @@ struct vk_op_flash_attn_split_k_reduce_push_constants {
     uint32_t sinks;
 };
 
+// Polaris FA decode v2 (patch 1100), shader fa_dec_q8_w64.comp. Strides: Q in floats, K/V in bytes, mask in f16 elements.
+struct vk_op_fa2_push_constants {
+    uint32_t KV;
+    uint32_t N;
+    uint32_t split_len;   // multiple of 64
+    uint32_t n_split;
+    uint32_t q_nb1;
+    uint32_t q_nb2;
+    uint32_t k_nb1;
+    uint32_t k_nb2;
+    uint32_t v_nb1;
+    uint32_t v_nb2;
+    uint32_t m_nb1;
+    uint32_t has_mask;
+    uint32_t n_head;
+    float    scale;       // op scale * log2(e)
+};
+
 struct vk_op_flash_attn_mask_opt_push_constants {
     uint32_t nem0;
     uint32_t nem1;
@@ -1011,7 +1090,7 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     const uint32_t a_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
     const uint32_t d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
 
-    p.misalign_offsets = (a_offset << 16) | d_offset;
+    p.misalign_offsets = (p.misalign_offsets & 0x80000000u) | (a_offset << 16) | d_offset;   // bit 31: patch 1062 contiguous flag (preset by the caller)
 
     GGML_UNUSED(src1);
     GGML_UNUSED(src2);
@@ -1093,7 +1172,8 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     GGML_ASSERT(b_offset <= 0xFF);
     GGML_ASSERT(d_offset <= 0xFF);
 
-    p.misalign_offsets = (a_offset << 16) | (b_offset << 8) | d_offset;
+    GGML_ASSERT((p.misalign_offsets & 0x80000000u) == 0 || a_offset <= 0x7FFF);
+    p.misalign_offsets = (p.misalign_offsets & 0x80000000u) | (a_offset << 16) | (b_offset << 8) | d_offset;   // bit 31: patch 1062 contiguous flag (preset by the caller)
 
     GGML_UNUSED(src2);
     GGML_UNUSED(src3);

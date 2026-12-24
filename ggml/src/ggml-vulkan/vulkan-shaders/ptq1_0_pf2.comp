@@ -1,0 +1,140 @@
+#version 450
+// polaris.cpp (patch 1040, docs/arch/prefill-p1-gemm.md S3 + apendice B): PTQ1_0 prefill GEMM "P1-F" for AMD GCN4 / gfx803 (wave64, no fp16 ALU).
+// Same contract as ptq1_0_pf.comp (patch 1006): D[N x M] = Y[N x K] * W[M x K]^T, Y read in its NATURAL layout [token][stride_y], W in IBCH, D [token][stride_d].
+// Difference: the activation is WAVE-UNIFORM. One WG = 8 waves (512 threads) = a 128-row x (8*NT)-token tile; wave w owns tokens [tg*NT, tg*NT+NT), tg = tn*8+w.
+// Lane l owns rows m0+l and m0+64+l (RL = 2). Y values are read through uniform indices (s_buffer_load_dwordx16 -> SGPR) and enter v_mac_f32 as the scalar operand;
+// only the decoded weights go through LDS (Wf[k][lane] = vec2(row l, row l+64), 32 k per stage, 16 KB), so one ds_read_b64 feeds NT*2 FMAs.
+// Bit-exact with ptq1_0_pf: same decode (trit = ((b*3^t mod 256)*3)>>8, w = fma(float(t), d, -d)), one accumulator per output, k = 0..K-1 in natural order, acc starts at 0, fma(w, y, acc).
+// Tokens >= N read the clamped last token (finite data, never stored); rows >= M decode to weight 0 (never stored).
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+#ifndef NT
+#define NT 8
+#endif
+#ifndef KC
+#define KC 16
+#endif
+#define NWAVE 8
+#define RL 2u
+#define BM 128u
+#define BK 32u
+#define BN (NWAVE * NT)
+
+layout(local_size_x = NWAVE * 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly restrict buffer W { uint w1[]; };    // IBCH: w1[((ib*7 + word) * n_rg + rg) * 4 + (row & 3)]
+layout(binding = 1) readonly restrict buffer Y { float yf[]; };   // [token][stride_y]
+layout(binding = 2) writeonly restrict buffer D { float d1[]; };  // [token][stride_d]
+
+layout(push_constant) uniform PC {
+    uint M;          // weight rows (= dst ne0), multiple of 4
+    uint N;          // tokens (= dst ne1)
+    uint nb;         // K / 128
+    uint stride_y;   // floats between tokens in Y
+    uint stride_d;   // floats between tokens in D
+    uint tiles_n;    // ceil(N / BN)
+    uint tiles_m;    // ceil(M / BM)
+    uint order;      // 0: token tile fastest, 1: row tile fastest
+} pc;
+
+shared vec2 Wf[BK * 64u];            // [k][lane] -> (row lane, row lane + 64), 16 KB
+
+const uint MASK = 0x00FF00FFu;
+
+uvec4 tr4(const uint x, const uint P) {   // trits of plane P for the 4 bytes of x (j = 0..3)
+    const uint qe = ((x & MASK) * P) & MASK, qo = (((x >> 8u) & MASK) * P) & MASK;
+    const uint te = (qe * 3u) >> 8u, to = (qo * 3u) >> 8u;
+    return uvec4(te & 0xFFu, to & 0xFFu, (te >> 16u) & 0xFFu, (to >> 16u) & 0xFFu);
+}
+void put(const uint k, const uint row, const uint t, const float d) { Wf[k * 64u + (row & 63u)][row >> 6u] = fma(float(t), d, -d); }
+void put4(const uint k0, const uint row, const uvec4 t, const float d) {
+    put(k0, row, t.x, d); put(k0 + 1u, row, t.y, d); put(k0 + 2u, row, t.z, d); put(k0 + 3u, row, t.w, d);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 63u;
+    const uint wv = subgroupBroadcastFirst(tid >> 6u);               // wave-uniform in the SGPR sense (tid >> 6 itself sends Y to VMEM)
+    const uint tile = gl_WorkGroupID.x;
+    const uint tn = pc.order == 0u ? tile % pc.tiles_n : tile / pc.tiles_m;
+    const uint tm = pc.order == 0u ? tile / pc.tiles_n : tile % pc.tiles_m;
+    const uint m0 = tm * BM;
+    const uint n_rg = pc.M >> 2u;
+    const uint tg = tn * NWAVE + wv;
+
+    // decode mapping: thread -> (row drow, part q); q is uniform per wave (2 waves per q)
+    const uint drow = tid & 127u, q = tid >> 7u;
+    const uint grow = m0 + drow;
+    const bool aact = grow < pc.M;
+    const uint g_rg = grow >> 2u, g_rsub = grow & 3u;
+
+    // Y row bases of this wave's tokens (clamped; uniform)
+    uint ybase[NT];
+    [[unroll]] for (uint t = 0u; t < NT; ++t) ybase[t] = min(tg * uint(NT) + t, pc.N - 1u) * pc.stride_y;
+
+    float acc[RL * NT];
+    [[unroll]] for (uint i = 0u; i < RL * NT; ++i) acc[i] = 0.0;
+
+    // per-thread weight words of one 128-block: z (word 6), x = word q, y = word 4 + (q & 1), y2 = word 5 (q == 2 only); loaded one block ahead
+    uint z = 0u, x = 0u, y = 0u, y2 = 0u;
+    if (aact) {
+        z = w1[((6u) * n_rg + g_rg) * 4u + g_rsub]; x = w1[((q) * n_rg + g_rg) * 4u + g_rsub]; y = w1[((4u + (q & 1u)) * n_rg + g_rg) * 4u + g_rsub];
+        if (q == 2u) y2 = w1[((5u) * n_rg + g_rg) * 4u + g_rsub];
+    }
+
+    for (uint ib = 0u; ib < pc.nb; ++ib) {
+        const uint cz = z, cx = x, cy = y, cy2 = y2;
+        if (aact && ib + 1u < pc.nb) {
+            const uint b = (ib + 1u) * 7u;
+            z = w1[((b + 6u) * n_rg + g_rg) * 4u + g_rsub]; x = w1[((b + q) * n_rg + g_rg) * 4u + g_rsub]; y = w1[((b + 4u + (q & 1u)) * n_rg + g_rg) * 4u + g_rsub];
+            if (q == 2u) y2 = w1[((b + 5u) * n_rg + g_rg) * 4u + g_rsub];
+        }
+        const float d = aact ? unpackHalf2x16(((cz >> 8u) & 0xFFu) | ((cz >> 16u) & 0xFF00u)).x : 0.0;
+        for (uint st = 0u; st < 4u; ++st) {                           // local k = k - 32 st
+            if (st == 0u) {
+                put4(4u * q, drow, tr4(cx, 1u), d); put4(16u + 4u * q, drow, tr4(cx, 3u), d);
+            } else if (st == 1u) {
+                put4(4u * q, drow, tr4(cx, 9u), d); put4(16u + 4u * q, drow, tr4(cx, 27u), d);
+            } else if (st == 2u) {
+                put4(4u * q, drow, tr4(cx, 81u), d);                                               // k 64..79
+                put4(16u + 8u * (q >> 1u) + 4u * (q & 1u), drow, tr4(cy, (q >> 1u) == 0u ? 1u : 3u), d);   // k 80+8t+j, t = q >> 1
+            } else {
+                if (q < 2u) { put4(4u * q, drow, tr4(cy, 9u), d); put4(8u + 4u * q, drow, tr4(cy, 27u), d); }   // k 96..111
+                else if (q == 2u) { put4(16u, drow, tr4(cy, 81u), d); put4(20u, drow, tr4(cy2, 81u), d); }       // k 112..119
+                else {                                                                               // qh: k 120 + 2t + h
+                    const uint z2 = cz & MASK;
+                    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                        const uint P = t == 0u ? 1u : (t == 1u ? 3u : (t == 2u ? 9u : 27u));
+                        const uint tt = ((((z2 * P) & MASK) * 3u) >> 8u);
+                        put(24u + 2u * t, drow, tt & 0xFFu, d); put(25u + 2u * t, drow, (tt >> 16u) & 0xFFu, d);
+                    }
+                }
+            }
+            barrier();
+            const uint k0 = ib * 128u + st * BK;
+            [[unroll]] for (uint kc = 0u; kc < BK; kc += KC) {
+                vec2 w[KC];
+                [[unroll]] for (uint i = 0u; i < KC; ++i) w[i] = Wf[(kc + i) * 64u + lane];
+                [[unroll]] for (uint t = 0u; t < NT; ++t) {
+                    const uint yb = ybase[t] + k0 + kc;
+                    [[unroll]] for (uint i = 0u; i < KC; ++i) {
+                        const float yv = yf[yb + i];                                                  // uniform -> s_buffer_load_dwordx16
+                        acc[t]      = fma(w[i].x, yv, acc[t]);
+                        acc[NT + t] = fma(w[i].y, yv, acc[NT + t]);
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < RL; ++r) {
+        const uint row = m0 + r * 64u + lane;
+        [[unroll]] for (uint j = 0u; j < NT; ++j) {
+            const uint tok = tg * uint(NT) + j;
+            if (row < pc.M && tok < pc.N) d1[tok * pc.stride_d + row] = acc[r * NT + j];
+        }
+    }
+}

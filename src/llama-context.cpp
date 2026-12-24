@@ -636,6 +636,7 @@ llama_context::~llama_context() {
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    polaris_gs.report("final", true);
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.hparams.no_alloc && !opt_ctx) {
@@ -795,6 +796,7 @@ void llama_context::sched_reserve() {
     synchronize();
 
     mtp_chain_cache.clear();  // ARC-LAB: built under the old settings
+    polaris_shape_cache.clear(); polaris_shape_denied.clear(); polaris_shape_bytes = 0;  // Polaris 1075
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1078,6 +1080,10 @@ bool llama_context::memory_update(bool optimize) {
             }
         }
         gf_res_prev_active = nullptr;
+        for (auto & kv : polaris_shape_cache) {   // Polaris 1075
+            for (auto & res : kv.second.e.res) { if (res) { res->reset(); } }
+            kv.second.e.active = nullptr;
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1631,6 +1637,66 @@ llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_t
     return &(mtp_chain_cache[key] = std::move(e));
 }
 
+static int polaris_env_int(const char * name, int def) {
+    const char * e = getenv(name);
+    return e != nullptr ? atoi(e) : def;
+}
+
+// 0: off (default); 1: MTP draft context; 2: MTP draft context + target context (small batches)
+static int polaris_shape_cache_mode() {
+    static const int m = polaris_env_int("LLAMA_POLARIS_SHAPE_CACHE", 0);
+    return m;
+}
+
+llama_context::polaris_shape_entry * llama_context::polaris_shape_entry_for(uint32_t n_tokens, bool & fresh) {
+    fresh = false;
+    const int mode = polaris_shape_cache_mode();
+    if (mode <= 0 || cparams.mtp_chain_n > 0 || cparams.pipeline_parallel) {
+        return nullptr;
+    }
+    const bool is_draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+    static const uint32_t max_tok = (uint32_t) std::max(1, polaris_env_int("LLAMA_POLARIS_SHAPE_CACHE_MAXTOK", 8));
+    if (!is_draft && (mode < 2 || n_tokens > max_tok)) {
+        return nullptr;
+    }
+    if (polaris_shape_denied.count(n_tokens)) {
+        return nullptr;
+    }
+    auto it = polaris_shape_cache.find(n_tokens);
+    if (it != polaris_shape_cache.end()) {
+        return &it->second;
+    }
+    if (polaris_shape_cache.size() >= 8) {
+        synchronize();
+        polaris_shape_cache.clear();
+        polaris_shape_bytes = 0;
+    }
+    const size_t max_nodes = graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
+    polaris_shape_entry pe;
+    pe.e.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false,
+                                            cparams.op_offload));
+    for (auto & res : pe.e.res) { res.reset(new llm_graph_result(max_nodes)); }
+    fresh = true;
+    return &(polaris_shape_cache[n_tokens] = std::move(pe));
+}
+
+void llama_context::polaris_graph_stats::report(const char * tag, bool final_) {
+    if (n_tot == 0 && n == 0) {
+        return;
+    }
+    std::string why;
+    for (const auto & [k, v] : miss) {
+        why += (why.empty() ? "" : ", ") + k + " " + std::to_string(v);
+    }
+    const uint64_t nn = final_ ? n_tot + n : n, rr = final_ ? reused_tot + reused : reused;
+    fprintf(stderr, "polaris-graph-stats[%s]: %s %llu process_ubatch, graph reused %llu, rebuilt %llu (%s)\n",
+            tag, final_ ? "TOTAL" : "last", (unsigned long long) nn, (unsigned long long) rr, (unsigned long long) (nn - rr),
+            why.empty() ? "-" : why.c_str());
+    n_tot += n; reused_tot += reused;
+    n = reused = 0;
+    miss.clear();
+}
+
 void llama_context::mtp_chain_reuse_stats::report() {
     std::string why;
     for (const auto & [k, v] : miss) {
@@ -1899,6 +1965,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }();
     const bool chain_stats = chain_stats_on && cparams.mtp_chain_n > 0;
     const int64_t t_cs0 = chain_stats ? ggml_time_us() : 0;
+    static const bool polaris_gs_on = polaris_env_int("LLAMA_POLARIS_GRAPH_STATS", 0) != 0 || polaris_shape_cache_mode() > 0;
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -1914,10 +1981,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (chain_stats) {
             mtp_chain_rs.reused++;
         }
+        if (polaris_gs_on) {
+            polaris_gs.n++; polaris_gs.reused++;
+        }
     } else {
         if (chain_stats) {
             const std::string why = graph_reuse_disable ? std::string("disabled") : res->reuse_miss_reason(gparams);
             mtp_chain_rs.miss[why.empty() ? std::string("?") : why]++;
+        }
+        if (polaris_gs_on) {
+            const std::string why = graph_reuse_disable ? std::string("disabled") : (gf_res_prev_active != res ? std::string("no-prev") : res->reuse_miss_reason(gparams));
+            polaris_gs.miss[why.empty() ? std::string("?") : why]++;
+            polaris_gs.n++;
         }
         gf_res_prev_active = nullptr;
         res->reset();
@@ -1961,6 +2036,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const int64_t t_cs2 = chain_stats ? ggml_time_us() : 0;
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (polaris_gs_on && polaris_gs.n >= 64) {
+        polaris_gs.report(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "draft" : "target", false);
+    }
 
     if (chain_stats) {
         const int64_t t_cs3 = ggml_time_us();
@@ -2461,7 +2539,47 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             std::swap(gf_res_prev_active, chain_e->active);
         }
 
+        // Polaris 1075: the regular path on a per-shape cached sched + graph. The swap stays until the end of this ubatch
+        // (the output extraction below looks tensors up in `sched`); the guard undoes it on every exit.
+        bool shape_fresh = false;
+        polaris_shape_entry * shape_pe = chain_e ? nullptr : polaris_shape_entry_for(ubatch.n_tokens, shape_fresh);
+        struct shape_guard {
+            llama_context * c; polaris_shape_entry * pe; uint32_t key; bool evict = false;
+            ~shape_guard() {
+                if (!pe) { return; }
+                std::swap(c->sched,       pe->e.sched);
+                std::swap(c->gf_res_prev, pe->e.res);
+                std::swap(c->gf_res_prev_active, pe->e.active);
+                if (evict) {
+                    c->synchronize();
+                    c->polaris_shape_bytes -= pe->bytes;
+                    c->polaris_shape_cache.erase(key);
+                }
+            }
+        } shape_g { this, shape_pe, ubatch.n_tokens };
+        if (shape_pe) {
+            std::swap(sched,       shape_pe->e.sched);
+            std::swap(gf_res_prev, shape_pe->e.res);
+            std::swap(gf_res_prev_active, shape_pe->e.active);
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (shape_pe && res && shape_fresh) {
+            size_t b = 0;
+            for (auto * be : backend_ptrs) { b += ggml_backend_sched_get_buffer_size(sched.get(), be); }
+            shape_pe->bytes = b;
+            polaris_shape_bytes += b;
+            const size_t cap = (size_t) std::max(1, polaris_env_int("LLAMA_POLARIS_SHAPE_CACHE_MB", 256)) * 1048576;
+            LLAMA_LOG_INFO("%s: shape-cache[%s] n_tokens=%u new entry, compute buffers %.2f MiB (cache total %.2f MiB, %zu entries)\n", __func__,
+                    cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "draft" : "target", ubatch.n_tokens, b / 1048576.0,
+                    polaris_shape_bytes / 1048576.0, polaris_shape_cache.size());
+            if (polaris_shape_bytes > cap) {
+                LLAMA_LOG_WARN("%s: shape-cache over LLAMA_POLARIS_SHAPE_CACHE_MB, n_tokens=%u not cached\n", __func__, ubatch.n_tokens);
+                polaris_shape_denied.insert(ubatch.n_tokens);
+                shape_g.evict = true;
+            }
+        }
 
         if (chain_e) {
             // the per-step argmax rows, mapped to tokens in get_mtp_chain_ids()

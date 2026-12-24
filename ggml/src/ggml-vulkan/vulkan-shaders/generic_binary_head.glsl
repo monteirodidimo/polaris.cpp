@@ -39,7 +39,10 @@ uint get_idx() {
     return gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
 }
 
-uint get_aoffset() { return p.misalign_offsets >> 16; }
+// patch 1062 (GGML_VK_POLARIS_CONTIG=1): bit 31 of misalign_offsets = "src0, src1 and dst are contiguous and have the same shape": element idx of all three is idx itself
+// (no 4D index decomposition: 54 v_mul_lo_u32 per element-pair in add/mul/*_mul, a latency chain). Set by the host only when the three tensors qualify; a_offset <= 0x7FFF then.
+bool is_contig() { return (p.misalign_offsets & 0x80000000u) != 0u; }
+uint get_aoffset() { return (p.misalign_offsets >> 16) & 0x7FFFu; }
 uint get_boffset() { return (p.misalign_offsets >> 8) & 0xFF; }
 uint get_doffset() { return p.misalign_offsets & 0xFF; }
 

@@ -1,0 +1,78 @@
+#version 450
+// Polaris 1057: exact GPU argmax (GGML_VK_POLARIS_GPU_ARGMAX=1), one workgroup per row, WG = 1024 lanes (16 waves of 64).
+// Tie rule = the host greedy sampler (llama_sampler_greedy_apply: strict '>'): the LOWEST index among the maxima wins.
+// NaN never wins (it fails every '>'), an all-NaN / all -inf row returns 0. Reads are strided by the WG size with 4 independent
+// loads in flight per lane; per lane the indices ascend, so the strict '>' keeps the lowest index of that lane. The wave reduce is
+// subgroupMax + subgroupMin(index of the maxima), the cross-wave reduce goes through LDS with the same rule.
+
+#include "generic_head.glsl"
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#define NOIDX 0xFFFFFFFFu
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 1024;
+
+#define NEG_INF uintBitsToFloat(0xFF800000u)
+
+shared float tmpmax[128];   // up to 1024 / 8 waves (wave64 on Polaris: 16)
+shared uint  tmpidx[128];
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint col = gl_LocalInvocationID.x;
+    if (row >= p.KY) {
+        return;
+    }
+    const uint base = row * p.KX;
+
+    float amax = NEG_INF;
+    uint  aidx = NOIDX;
+
+    // the trip count is uniform across the WG (the subgroup ops below must see a converged wave); out-of-range lanes read -inf
+    for (uint b0 = 0; b0 < p.KX; b0 += 4 * BLOCK_SIZE) {
+        const uint i  = b0 + col;
+        const uint i1 = i + BLOCK_SIZE, i2 = i + 2 * BLOCK_SIZE, i3 = i + 3 * BLOCK_SIZE;
+        const float v0 = i  < p.KX ? data_a[base + i]  : NEG_INF;
+        const float v1 = i1 < p.KX ? data_a[base + i1] : NEG_INF;
+        const float v2 = i2 < p.KX ? data_a[base + i2] : NEG_INF;
+        const float v3 = i3 < p.KX ? data_a[base + i3] : NEG_INF;
+        if (v0 > amax) { amax = v0; aidx = i;  }
+        if (v1 > amax) { amax = v1; aidx = i1; }
+        if (v2 > amax) { amax = v2; aidx = i2; }
+        if (v3 > amax) { amax = v3; aidx = i3; }
+    }
+
+    // wave reduce: max value, then the lowest index among the lanes holding it
+    const float wmax = subgroupMax(amax);
+    const uint  widx = subgroupMin(amax == wmax ? aidx : NOIDX);
+
+    const uint nwaves = (BLOCK_SIZE + gl_SubgroupSize - 1) / gl_SubgroupSize;
+    if (gl_SubgroupInvocationID == 0) {
+        tmpmax[gl_LocalInvocationID.x / gl_SubgroupSize] = wmax;
+        tmpidx[gl_LocalInvocationID.x / gl_SubgroupSize] = widx;
+    }
+    barrier();
+    if (gl_LocalInvocationID.x < gl_SubgroupSize) {
+        float m = NEG_INF;
+        uint  x = NOIDX;
+        for (uint w = gl_SubgroupInvocationID; w < nwaves; w += gl_SubgroupSize) {
+            const float mw = tmpmax[w];
+            const uint  xw = tmpidx[w];
+            if (mw > m || (mw == m && xw < x)) { m = mw; x = xw; }
+        }
+        const float gmax = subgroupMax(m);
+        const uint  gidx = subgroupMin(m == gmax ? x : NOIDX);
+        if (gl_SubgroupInvocationID == 0) {
+            data_d[row] = D_TYPE(gidx == NOIDX ? 0u : gidx);
+        }
+    }
+}

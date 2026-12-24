@@ -1,0 +1,150 @@
+#version 450
+// Prototype (design B, docs/arch/gdn2-design.md): bit-exact with gated_delta_net.comp GDN_INPLACE
+// (S_V = 128, KDA = 0, SUBGROUP_SIZE = 64, LANES_PER_COLUMN = 8, clustered reduce) using 16 lanes per column.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+const uint S_V = 128;
+const uint LPC = 16;              // lanes per column (2 x the original 8)
+const uint COLS_PER_WG = 64 / LPC;
+const uint RPL = S_V / LPC;       // 8 rows per lane
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint H;
+    uint n_tokens;
+    uint n_seqs;
+    uint s_off;
+    uint sq1, sq2, sq3;
+    uint sv1, sv2, sv3;
+    uint sb1, sb2, sb3;
+    uint neq1, rq3;
+    float scale;
+    uint K;
+    uint ip_in_off;
+    uint ip_out_off;
+    uint ip_row_stride;
+    uint ip_idx_off;
+    uint ip_slot_stride;
+#ifdef GDN_RAW
+    uint raw_dt_off;
+    uint raw_a_off;
+#endif
+};
+
+layout(binding = 0) readonly buffer QBuf    { float data_q[];    };
+layout(binding = 1) readonly buffer KBuf    { float data_k[];    };
+layout(binding = 2) readonly buffer VBuf    { float data_v[];    };
+layout(binding = 3) readonly buffer GBuf    { float data_g[];    };
+layout(binding = 4) readonly buffer BetaBuf { float data_beta[]; };
+layout(binding = 5)          buffer StateBuf{ float data_state[];};
+layout(binding = 6)          buffer DstBuf  { float data_dst[];  };
+layout(binding = 7) readonly buffer IdxBuf  { int   data_idx[];  };
+#ifdef GDN_RAW
+// Polaris F-4 (patch 1036): raw gates computed here (the same code as gated_delta_net.comp GDN_RAW, gdn_raw_gates.glsl)
+#include "gdn_raw_gates.glsl"
+layout(binding = 8) readonly buffer DtBuf   { float data_dt[];   };
+layout(binding = 9) readonly buffer ABuf    { float data_a[];    };
+#endif
+
+void main() {
+    const uint head_id = gl_WorkGroupID.x;
+    const uint seq_id  = gl_WorkGroupID.y;
+    const uint li      = gl_SubgroupInvocationID % LPC;
+    const uint h       = li / 8u;          // which half of the original 16-term chain
+    const uint p       = li % 8u;          // original lane = partial index
+    const uint col     = gl_WorkGroupID.z * COLS_PER_WG + gl_SubgroupInvocationID / LPC;
+    // original row r * 8 + p with r = 8h + jj  ->  64h + 8jj + p
+    const uint row0    = h * 64u + p;
+
+    const uint iq1 = head_id % neq1;
+    const uint iq3 = seq_id / rq3;
+
+    const uint state_size = S_V * S_V;
+    const uint in_base  = ip_in_off + uint(data_idx[ip_idx_off + seq_id]) * ip_row_stride + head_id * state_size + col * S_V + row0;
+    const uint out_base = ip_out_off + head_id * state_size + col * S_V + row0;
+
+    float s[RPL];
+    [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+        s[jj] = data_state[in_base + jj * 8u];
+    }
+
+    uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
+
+    for (uint t = 0; t < n_tokens; t++) {
+        const uint q_off  = iq3 * sq3 + t * sq2 + iq1 * sq1 + row0;
+        const uint v_off  = seq_id * sv3 + t * sv2 + head_id * sv1;
+        const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
+#ifdef GDN_RAW
+        const float beta_val = gdn_raw_beta(data_beta[gb_off]);
+#else
+        const float beta_val = data_beta[gb_off];
+#endif
+
+        float k_reg[RPL];
+        float q_reg[RPL];
+        [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+            k_reg[jj] = data_k[q_off + jj * 8u];
+            q_reg[jj] = data_q[q_off + jj * 8u];
+        }
+#ifdef GDN_RAW
+        const float g_val = exp(gdn_raw_g(data_g[gb_off], data_dt[raw_dt_off + head_id], data_a[raw_a_off + head_id]));
+#else
+        const float g_val = exp(data_g[gb_off]);
+#endif
+        const float v_val = data_v[v_off + col];
+
+        // k . S: rows r = 0..7 (h = 0) from zero, then rows 8..15 (h = 1) continue the same chain
+        float a = 0.0;
+        [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+            a += g_val * s[jj] * k_reg[jj];
+        }
+        float b = subgroupShuffleXor(a, 8u);
+        [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+            b += g_val * s[jj] * k_reg[jj];
+        }
+        float kv = subgroupClusteredAdd(b, 8u);          // valid in the h == 1 cluster
+        const float kv_x = subgroupShuffleXor(kv, 8u);
+        kv = (h == 1u) ? kv : kv_x;
+
+        const float delta = (v_val - kv) * beta_val;
+
+        [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+            s[jj] = g_val * s[jj] + k_reg[jj] * delta;
+        }
+
+        float c = 0.0;
+        [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+            c += s[jj] * q_reg[jj];
+        }
+        float d = subgroupShuffleXor(c, 8u);
+        [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+            d += s[jj] * q_reg[jj];
+        }
+        const float attn = subgroupClusteredAdd(d, 8u);  // valid in the h == 1 cluster
+
+        if (li == 8u) {
+            data_dst[attn_off + col] = attn * scale;
+        }
+        attn_off += S_V * H;
+
+        if (K > 1u) {
+            const int target_slot = int(n_tokens) - 1 - int(t);
+            if (target_slot >= 0 && target_slot < int(K)) {
+                const uint slot_base = out_base + uint(target_slot) * ip_slot_stride;
+                [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+                    data_state[slot_base + jj * 8u] = s[jj];
+                }
+            }
+        }
+    }
+
+    if (K == 1u) {
+        [[unroll]] for (uint jj = 0; jj < RPL; jj++) {
+            data_state[out_base + jj * 8u] = s[jj];
+        }
+    }
+}

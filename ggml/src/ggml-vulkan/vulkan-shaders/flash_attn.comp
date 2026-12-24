@@ -19,6 +19,9 @@
 
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_KHR_shader_subgroup_vote : enable
+#ifdef FA_TAIL
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
 
 #include "types.glsl"
 #include "dot_product_funcs.glsl"
@@ -76,6 +79,95 @@ shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM 
 
 #ifdef MMQ
 #include "flash_attn_mmq_funcs.glsl"
+#endif
+
+
+#ifdef FA_TAIL
+// Polaris 1059 (GGML_VK_POLARIS_FA_TAIL=1): the split-K reduction (flash_attn_split_k_reduce.comp) becomes the tail of the last workgroup of each
+// (token, kv head, batch). Counter protocol = fusion-plan-v2 section 11.2 / ptq1_0_x4_gemv_lut32.comp T1..T3: coherent partial stores (binding 5), memoryBarrierBuffer +
+// barrier, invocation 0 atomicAdd on a 64 B-apart counter, the last arrival resets it, uniform s_last, acquire (memoryBarrierBuffer) before reading the partials.
+// The arithmetic reproduces fa_split_k_reduce (BLOCK_SIZE = 64 = wave): max over k (order free), L = sum_k exp(m_k - m_max) * l_k in the same halving tree
+// (L_i += L_(i+s), s = 32..1, lane i = split k, zero for k >= k_num), O = sum_k (k ascending) exp(m_k - m_max) * O_k[d], then sinks, * (1/L), clamp.
+layout (binding = 8) writeonly buffer DST { float data_dst[]; };
+layout (binding = 9) coherent buffer CNT { uint fa_cnt[]; };
+shared uint fa_s_last;
+#define FA_KMAX 32
+#define FA_NEG_INF uintBitsToFloat(0xFF800000u)
+
+void fa_tail_reduce()
+{
+    memoryBarrierBuffer();   // [T1] every thread: its partial stores are complete (s_waitcnt vmcnt(0)) before the arrival
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        const uint ci = p.cnt_base + 16u * (gqa_iq1 + p.ne2 * (gl_WorkGroupID.y + p.nek2 * iq3));
+        const uint old = atomicAdd(fa_cnt[ci], 1u);
+        const bool last = (old == p.k_num - 1u);
+        if (last) atomicExchange(fa_cnt[ci], 0u);
+        fa_s_last = last ? 1u : 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (fa_s_last == 0u) return;   // uniform in the WG
+    memoryBarrierBuffer();         // [T3] acquire
+
+    const uint lane  = gl_LocalInvocationID.x & 63u;
+    const uint wave  = gl_LocalInvocationID.x >> 6u;
+    const uint nwave = WorkGroupSize >> 6u;
+    const uint lm0   = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2u * (p.k_num * (gqa_iq1 + p.ne2 * iq3));
+    const uint lms   = p.ne1 * 2u;
+    const bool has_sink = (p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0;
+    const float FLT_MAX_ = uintBitsToFloat(0x7F7FFFFF);
+
+    for (uint h = wave; h < p.gqa_ratio; h += nwave) {
+        const uint n  = iq2 + h;
+        const bool act = lane < p.k_num;
+        const uint kc  = min(lane, p.k_num - 1u);
+        const float l_k = data_o[lm0 + kc * lms + n];
+        const float m_k = data_o[lm0 + kc * lms + p.ne1 + n];
+        const float m_max = subgroupMax(act ? m_k : FA_NEG_INF);
+        const float e_k = act ? exp(m_k - m_max) : 0.0;
+        float L = act ? e_k * l_k : 0.0;
+        [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+            L += subgroupShuffle(L, (lane + s) & 63u);
+        }
+        L = subgroupShuffle(L, 0u);
+
+        float sink = 0.0;
+        if (has_sink) {
+            sink = data_s[n];
+            float ms = 1.0f;
+            float vs = 1.0f;
+            if (sink > m_max) {
+                ms = exp(m_max - sink);
+            } else {
+                vs = exp(sink - m_max);
+            }
+            L = L*ms + vs;
+        }
+        L = (L == 0.0) ? 0.0 : 1.0 / L;
+
+        [[unroll]] for (uint c = 0u; c < HSV / 64u; ++c) {
+            const uint d = c * 64u + lane;
+            float ov[FA_KMAX];
+            [[unroll]] for (uint k = 0u; k < FA_KMAX; ++k) {
+                const uint kk = min(k, p.k_num - 1u);
+                ov[k] = data_o[HSV * p.ne1 * (kk + p.k_num * (gqa_iq1 + p.ne2 * iq3)) + HSV * n + d];
+            }
+            float O = 0.0;
+            [[unroll]] for (uint k = 0u; k < FA_KMAX; ++k) {
+                if (k < p.k_num) {
+                    O += subgroupShuffle(e_k, k) * ov[k];
+                }
+            }
+            if (has_sink && sink > m_max) {
+                O *= exp(m_max - sink);
+            }
+            O *= L;
+            O = clamp(O, -FLT_MAX_, FLT_MAX_);
+            data_dst[(iq3 * p.ne2 + gqa_iq1) * p.ne1 * HSV + HSV * n + d] = O;
+        }
+    }
+}
 #endif
 
 void main() {
@@ -692,6 +784,9 @@ void main() {
                     perElemOpStoreCol0(row, 0u, ACC_TYPE(Mf[r]), o_offset + p.ne1, iq2, N);
                 }
             }
+#ifdef FA_TAIL
+            fa_tail_reduce();
+#endif
         } else {
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                 const uint row = tile_row(r);

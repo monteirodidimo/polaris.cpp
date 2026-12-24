@@ -31,7 +31,8 @@ uint get_idx() {
     return gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
 }
 
-uint get_aoffset() { return p.misalign_offsets >> 16; }
+bool is_contig() { return (p.misalign_offsets & 0x80000000u) != 0u; }   // patch 1062: src0 and dst contiguous, same shape (see generic_binary_head.glsl)
+uint get_aoffset() { return (p.misalign_offsets >> 16) & 0x7FFFu; }
 uint get_doffset() { return p.misalign_offsets & 0xFFFF; }
 
 uint src0_idx(uint idx) {

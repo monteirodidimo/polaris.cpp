@@ -1,0 +1,59 @@
+#version 450
+// MC5 (patch 1029, GGML_VK_POLARIS_LUT243_PRE=1): per-activation pre-pass of the PTQ1_0 LUT243 GEMV (docs/arch/mtp-multicol-v2.md section 3.1).
+// polaris.cpp -- Dono: Sonnet.  Computes EVERY 243-entry table of the activation y (NUM_COLS columns of K floats) once:
+//   T[ib][step][slot][col][244] f32, step 0..12 (0 = qh, positions (24, 25), 81 valid entries; 1 + 2 ch + h = qs positions (4 ch + h, 4 ch + h + 2), 243 entries), slot 0/1 = position pa/pb of the step,
+//   entry stride 244 (as T243_STRIDE of the GEMV), step stride T243_PSTEP = round16(2 * NUM_COLS * 244) floats (64 B aligned).
+// One workgroup = one (ib, step); lane t = entry j = t of every (slot, col) table. SAME fma chain as build243 in ptq1_0_x4_gemv_lut32.comp (i = 0..4, qh 1..4: dg0 * y first, then fma): bit-exact.
+// Bindings: 0 = y (readonly, col * K + k), 1 = T (writeonly). Push constant: nb = K / 128.
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef NUM_COLS
+#define NUM_COLS 2
+#endif
+#if NUM_COLS < 2 || NUM_COLS > 4
+#error "NUM_COLS must be 2..4"
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer Y { float y[]; };
+layout(binding = 1) writeonly buffer T { float t[]; };
+layout(push_constant) uniform PC { uint nb; } pc;
+
+const uint T243_PSTEP = (2u * NUM_COLS * 244u + 15u) & ~15u;
+
+uint el(const uint p, const uint t) {   // same as the GEMV: element (0..127) of trit t of the byte at position p
+    return p < 16u ? 16u * t + p : (p < 24u ? 80u + 8u * t + (p - 16u) : 120u + 2u * t + (p - 24u));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ib   = gl_WorkGroupID.x / 13u;
+    const uint step = gl_WorkGroupID.x - ib * 13u;
+    const bool qh   = step == 0u;
+    const uint pa   = qh ? 24u : 4u * ((step - 1u) >> 1u) + ((step - 1u) & 1u);
+    const uint pb   = qh ? 25u : pa + 2u;
+    const uint j    = lane < 243u ? lane : 121u;   // 121 = 11111 base 3: all digits 0 after centring (unused lanes)
+    const float dg0 = float(j / 81u) - 1.0, dg1 = float((j / 27u) % 3u) - 1.0, dg2 = float((j / 9u) % 3u) - 1.0, dg3 = float((j / 3u) % 3u) - 1.0, dg4 = float(j % 3u) - 1.0;
+    const uint ystr = pc.nb * 128u;
+    const uint obase = (ib * 13u + step) * T243_PSTEP;
+    [[unroll]] for (uint c = 0u; c < NUM_COLS; ++c) {
+        [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+            const uint p  = s == 0u ? pa : pb;
+            const uint yb = c * ystr + ib * 128u;
+            float v;
+            if (qh) {
+                v = dg1 * y[yb + el(p, 0u)];
+                v = fma(dg2, y[yb + el(p, 1u)], v);
+                v = fma(dg3, y[yb + el(p, 2u)], v);
+                v = fma(dg4, y[yb + el(p, 3u)], v);
+            } else {
+                v = dg0 * y[yb + el(p, 0u)];
+                v = fma(dg1, y[yb + el(p, 1u)], v);
+                v = fma(dg2, y[yb + el(p, 2u)], v);
+                v = fma(dg3, y[yb + el(p, 3u)], v);
+                v = fma(dg4, y[yb + el(p, 4u)], v);
+            }
+            if (lane < (qh ? 81u : 243u)) t[obase + (s * NUM_COLS + c) * 244u + lane] = v;
+        }
+    }
+}

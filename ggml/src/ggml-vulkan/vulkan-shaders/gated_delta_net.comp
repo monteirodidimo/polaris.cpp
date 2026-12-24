@@ -32,6 +32,18 @@ layout(push_constant) uniform Parameters {
     uint neq1, rq3;
     float scale;
     uint K;
+    // GDN_INPLACE only (Polaris): the state is read from, and the final state written back to, the
+    // recurrent cache itself. All offsets are in floats relative to the start of the StateBuf binding.
+    uint ip_in_off;     // cache offset of the first state row (descriptor misalignment included)
+    uint ip_out_off;    // cache offset of the row the final state is written to
+    uint ip_row_stride; // floats per cache row (S_V * S_V * H)
+    uint ip_idx_off;    // misalignment (in ints) of the row-index binding
+    uint ip_slot_stride;// floats between the cache rows of two snapshot slots (K > 1)
+#ifdef GDN_RAW
+    // Polaris F-4 (patch 1036): raw gates; src[3] = raw alpha, src[4] = raw beta (same strides), dt_bias and A bound after the existing bindings
+    uint raw_dt_off;    // misalignment (in floats) of the dt_bias binding
+    uint raw_a_off;     // misalignment (in floats) of the A binding
+#endif
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -39,8 +51,25 @@ layout(binding = 1) readonly  buffer KBuf     { FLOAT_TYPE data_k[];     };
 layout(binding = 2) readonly  buffer VBuf     { FLOAT_TYPE data_v[];     };
 layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
+#ifdef GDN_INPLACE
+layout(binding = 5)           buffer StateBuf { FLOAT_TYPE data_state[]; };
+#else
 layout(binding = 5) readonly  buffer StateBuf { FLOAT_TYPE data_state[]; };
+#endif
 layout(binding = 6)           buffer DstBuf   { FLOAT_TYPE data_dst[];   };
+#ifdef GDN_INPLACE
+layout(binding = 7) readonly  buffer IdxBuf   { int data_idx[];          };
+#endif
+#ifdef GDN_RAW
+#include "gdn_raw_gates.glsl"
+#ifdef GDN_INPLACE
+layout(binding = 8) readonly  buffer DtBuf    { FLOAT_TYPE data_dt[];    };
+layout(binding = 9) readonly  buffer ABuf     { FLOAT_TYPE data_a[];     };
+#else
+layout(binding = 7) readonly  buffer DtBuf    { FLOAT_TYPE data_dt[];    };
+layout(binding = 8) readonly  buffer ABuf     { FLOAT_TYPE data_a[];     };
+#endif
+#endif
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
@@ -103,9 +132,18 @@ void main() {
 
     const uint state_size = S_V * S_V;
     // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D.
+#ifdef GDN_INPLACE
+    // single sequence (host guarantees n_seqs == 1, K == 1): the gathered source row is chosen by the I32 index
+    // tensor of the elided GET_ROWS. Source row and destination row are either identical (each invocation reads
+    // exactly the elements it writes back, after its reads) or disjoint, so no other workgroup can observe a torn state.
+    const uint state_in_base       = ip_in_off + uint(data_idx[ip_idx_off + seq_id]) * ip_row_stride + head_id * state_size;
+    const uint state_out_base      = (seq_id * H + head_id) * state_size;
+    const uint state_ip_out_base   = ip_out_off + head_id * state_size;
+#else
     const uint state_in_base       = (seq_id * H + head_id) * state_size;
     // output state layout per slot: same per-(seq,head) offset as the single-slot case.
     const uint state_out_base      = (seq_id * H + head_id) * state_size;
+#endif
     const uint state_size_per_snap = state_size * H * n_seqs;
 
     FLOAT_TYPE s_shard[ROWS_PER_LANE];
@@ -123,7 +161,11 @@ void main() {
         const uint k_off = q_off;
         const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
         const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
+#ifdef GDN_RAW
+        const FLOAT_TYPE beta_val = FLOAT_TYPE(gdn_raw_beta(float(data_beta[gb_off])));
+#else
         const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
+#endif
 
         FLOAT_TYPE k_reg[ROWS_PER_LANE];
         FLOAT_TYPE q_reg[ROWS_PER_LANE];
@@ -135,7 +177,11 @@ void main() {
 
         FLOAT_TYPE g_exp[ROWS_PER_LANE];
         if (KDA == 0) {
+#ifdef GDN_RAW
+            const FLOAT_TYPE g_val = exp(FLOAT_TYPE(gdn_raw_g(float(data_g[gb_off]), float(data_dt[raw_dt_off + head_id]), float(data_a[raw_a_off + head_id]))));
+#else
             const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_g[gb_off]));
+#endif
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 g_exp[r] = g_val;
             }
@@ -173,17 +219,30 @@ void main() {
         if (K > 1u) {
             const int target_slot = int(n_tokens) - 1 - int(t);
             if (target_slot >= 0 && target_slot < int(K)) {
+#ifdef GDN_INPLACE
+                // snapshot slot -> its cache plane directly (the elided CPY of the compact snapshot region): the same
+                // elements this invocation read at the top, so no other invocation can observe a torn row.
+                const uint slot_base = state_ip_out_base + uint(target_slot) * ip_slot_stride;
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_state[slot_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+                }
+#else
                 const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                     data_dst[slot_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
                 }
+#endif
             }
         }
     }
 
     if (K == 1u) {
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+#ifdef GDN_INPLACE
+            data_state[state_ip_out_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+#else
             data_dst[s_off + state_out_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+#endif
         }
     }
 }

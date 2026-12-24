@@ -360,6 +360,34 @@ struct vk_queue {
 };
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
+// Highest NUM_COLS the Polaris PTQ1_0 x4 GEMV can be specialised for (pipelines are created per NUM_COLS).
+#define GGML_VK_PTQ1_X4_MAX_COLS 8   // lut32 (ne11 = 1..8); LUT v1 only exists for ne11 = 2..4 (slots 4..7 of pipeline_ptq1_x4_gemv stay null)
+struct vk_ptq1_x4_gemv_push_constants   { uint32_t nb, n_rows, rg_per_wave, n_slices; };
+struct vk_ptq1_pf_push_constants        { uint32_t M, N, nb, stride_y, stride_d, tiles_n, tiles_m, order; };
+struct vk_ptq1_pf_yq_push_constants     { uint32_t N, nb, stride_y, ng; };                                          // patch 1044: activation prep for the int8 prefill GEMMs
+struct vk_ptq1_pf8_push_constants       { uint32_t M, N, nb, stride_d, tiles_n, tiles_m, order, ng; };              // patch 1044: P1-S
+struct vk_ptq1_x4_reduce_push_constants { uint32_t n_rows, n_slices, fusion_flags; };
+// F1 multi-matrix GEMV (docs/arch/fusion-design.md 3.4; 128 B, same layout as the shader block)
+struct vk_ptq1_x4_mm_push_constants {
+    uint32_t nb, ibmajor, n_mem, flags;
+    uint32_t cnt_base, gy_total, epi_n;
+    float    epi_eps, epi_fscale;
+    uint32_t epi_signs_ne, epi_s_off, pad0;
+    uint32_t mem[3][4];   // {n_rows, bps, n_slices, wg_base}
+    uint32_t off[3][2];   // {w_off16, p_off4}
+    uint32_t pad1[2];
+};
+static_assert(sizeof(vk_ptq1_x4_mm_push_constants) == 128, "mm push block must be 128 B");
+struct vk_ptq1_x4_mm_reduce_push_constants { uint32_t n_mem, flags, pad0, pad1; uint32_t mem[3][4]; };   // mem: {n_rows, n_slices, wg_base (64-row blocks), p_off (floats)}
+static_assert(sizeof(vk_ptq1_x4_mm_reduce_push_constants) == 64, "mm reduce push block must be 64 B");
+struct vk_ptq1_x4_gemv_tail_push_constants { uint32_t nb, n_rows, bps, ibmajor, cnt_base, fusion_flags, pad0, pad1; };   // F2 (patch 1010): lut32 + split-K tail, see ptq1_0_x4_gemv_lut32.comp POLARIS_TAIL
+// F3b: SwiGLU -> signs -> FWHT(1024) epilogue that replaces the reduce of a gate+up multi-matrix group (docs/arch/fusion-design.md 4.3)
+struct vk_ptq1_x4_glu_fwht_push_constants { uint32_t n_rg, n_slices, p_off_g4, p_off_u4, signs_offset, signs_ne, segs_per_col, pad0; float scale; uint32_t pad1, pad2, pad3; };
+static_assert(sizeof(vk_ptq1_x4_glu_fwht_push_constants) == 48, "glu_fwht push block must be 48 B");
+struct vk_ptq1_x4_perm_push_constants   { uint32_t nb, dir; };   // dir 0: ggml -> x4, 1: x4 -> ggml
+struct vk_polaris_f32_push_constants    { uint32_t k4, m0, m1, lda0, lda1; };   // F32 "low" GEMV (alpha+beta pair): K/4, rows of matrix 0 / 1, row strides in vec4
+struct vk_ptq1_x4_tperm_push_constants  { uint32_t n_rows, m, dir; };   // IBCH transpose (m = K/128*7 words per row); dir 0: ggml -> ibch, 1: ibch -> ggml
+
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
@@ -837,6 +865,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_add_id_f32;
 
     vk_pipeline pipeline_concat_i8, pipeline_concat_i16, pipeline_concat_i32, pipeline_concat_i64;
+    vk_pipeline pipeline_concat_t_i32;  // patch 1023 P0-a: tiled CONCAT for transposed src1 (GGML_VK_POLARIS_CONCAT_T=1)
     vk_pipeline pipeline_upscale_nearest_f32, pipeline_upscale_bilinear_f32, pipeline_upscale_bicubic_f32, pipeline_upscale_bilinear_antialias_f32;
     vk_pipeline pipeline_scale_f32;
     vk_pipeline pipeline_log[2];
@@ -873,6 +902,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_rope_f32_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
+    vk_pipeline pipeline_rms_norm_s512_f32, pipeline_rms_norm_mul_s512_f32;  // patch 1061 (GGML_VK_POLARIS_RMS_S512=1, default OFF)
+    bool polaris_ibch_only = false;  // patch 1062 (GGML_VK_POLARIS_HOIST=1, default OFF): tail GEMV pipelines compiled for the IBCH layout only (pc.ibmajor == 2)
+    bool polaris_contig = false;     // patch 1062 (GGML_VK_POLARIS_CONTIG=1, default OFF): contiguous fast path of ADD/MUL/UNARY*MUL/SIGMOID
+    vk_pipeline pipeline_rms_norm_w64_f32, pipeline_rms_norm_mul_w64_f32, pipeline_l2_norm_w64_f32;  // patch 1023 P0-c (GGML_VK_POLARIS_NORM_W64=1)
 
     // [src/dst 0=fp32,1=fp16]
     vk_pipeline pipeline_exp[2];
@@ -945,7 +978,102 @@ struct vk_device_struct {
     vk_pipeline pipeline_sum_rows_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+    // Polaris PTQ1_0 "x4 rows" GEMV (AMD GCN, wave64). See ggml_vk_ptq1_x4_* in ggml-vulkan.cpp.
+    bool ptq1_x4_enabled = false;
+    uint64_t ptq1_x4_max_bytes = 0;   // largest tensor that gets repacked (upper bound of the per-context repack/unpack scratch, which is sized to the largest eligible tensor of the graph)
+    bool ptq1_x4_verbose = false;
+    bool ptq1_x4_loop_cols = true;    // ne11 > 1 without a NUM_COLS shader: one single-column GEMV per column (GGML_VK_PTQ1_X4_LOOP_COLS=0 -> unpack path)
+    bool ptq1_x4_any_usage = false;   // GGML_VK_PTQ1_X4_ANY_USAGE=1: also repack tensors that are not model weights (test-backend-ops)
+    vk_pipeline pipeline_ptq1_x4_gemv[GGML_VK_PTQ1_X4_MAX_COLS];  // index = NUM_COLS - 1; null = not implemented
+    vk_pipeline pipeline_ptq1_x4_reduce;
+    vk_pipeline pipeline_ptq1_x4_perm;
+    // F3 (patch 0004): IBCH layout [ib][ch][rg] + LUT 3+2 per wave kernels (lut32). IBCH is a transpose, so it is NOT done in place: it goes through the per-context scratch.
+    bool ptq1_x4_ibch = false;          // weights live in the IBCH layout (GGML_VK_PTQ1_X4_N1 = shfl|lds) instead of the in-place rg-major band layout (N1 = v0)
+    uint32_t polaris_pfd = 0;           // 1145: GGML_VK_POLARIS_PFD (0 | 2 | 3), default 0
+    bool     polaris_tail_lite = false; // 1148: GGML_VK_POLARIS_TAIL_LITE, default 0
+    uint32_t ptq1_x4_n1 = 1;            // ne11 == 1 kernel: 0 = v0 (rg-major), 1 = lut32 shuffle, 2 = lut32 LDS
+    bool ptq1_x4_nc_lut32 = true;       // ne11 = 2..4 kernel: lut32 (LDS, NUM_COLS = ne11) or LUT v1 (rg-major only)
+    uint32_t ptq1_x4_wgs_l32 = 360;     // target workgroups in flight for the lut32 split-K plan (GGML_VK_PTQ1_X4_WGS)
+    bool ptq1_wgs_table = true;         // GGML_VK_POLARIS_WGS_TABLE=0 disables the per-shape wgs table
+    uint32_t ptq1_x4_wgs_v1 = 144;      // same for LUT v1 (GGML_VK_PTQ1_X4_LUT_WGS, or GGML_VK_PTQ1_X4_WGS when set)
+    vk_pipeline pipeline_ptq1_x4_l32_shfl;
+    vk_pipeline pipeline_ptq1_x4_l32[GGML_VK_PTQ1_X4_MAX_COLS];   // index = NUM_COLS - 1
+    vk_pipeline pipeline_ptq1_x4_tperm;
+    // patch 1006: PTQ1_0 mul_mm for the prefill (ne11 > GGML_VK_PTQ1_X4_MAX_COLS) on the IBCH layout; default on, GGML_VK_POLARIS_MM=0 disables
+    bool ptq1_pf_enabled = false;
+    uint32_t ptq1_pf_min_cols = 9;      // GGML_VK_POLARIS_MM_MIN
+    uint32_t ptq1_pf_order = 0;         // GGML_VK_POLARIS_MM_ORDER
+    vk_pipeline pipeline_ptq1_pf;
+    vk_pipeline pipeline_ptq1_pf2;       // patch 1040: P1-F (ptq1_0_pf2), GGML_VK_POLARIS_PF2=1
+    bool ptq1_pf2_enabled = false;
+    // patches 1044 (P1-S SWAR int8) / 1064 (P1-L ternary LUT int8): GGML_VK_POLARIS_PF_INT8 = 1 (S) | lut (L); default off. Not bit-exact with the fp32 paths (int8 activations, D-25b).
+    uint32_t ptq1_pf_int8 = 0;           // 0 off, 1 P1-S, 2 P1-L, 3 P1-L16 F2 (l16), 4 P1-L16 F1 (l16f1)
+    bool ptq1_pf_yqdedup = false;        // patch 1130: GGML_VK_POLARIS_PF_YQDEDUP=1, reuse the int activation prep of the previous int GEMM when src1 is the same tensor
+    vk_pipeline pipeline_ptq1_pf_yq;
+    vk_pipeline pipeline_ptq1_pf_s8;
+    vk_pipeline pipeline_ptq1_pf_l8;      // patch 1064: P1-L (ptq1_0_pf_l8), GGML_VK_POLARIS_PF_INT8=lut
+    vk_pipeline pipeline_ptq1_pf_yq16;    // patch 1069: P1-L16 prep (L1-scaled int16), F2 unit map
+    vk_pipeline pipeline_ptq1_pf_yq16f1;  //               F1 unit map
+    vk_pipeline pipeline_ptq1_pf_l16;     // patch 1069: P1-L16 F2 (GGML_VK_POLARIS_PF_INT8=l16)
+    vk_pipeline pipeline_ptq1_pf_l16f1;   //               P1-L16 F1 (GGML_VK_POLARIS_PF_INT8=l16f1)
+    // patch 1132: per-shape grid order of the L16 GEMM, GGML_VK_POLARIS_PF_TILETAB="M:ORDER,..." (ORDER 0 | 1 | G >= 2 row tiles per group); default empty = GGML_VK_POLARIS_MM_ORDER for every shape
+    // (a BM = 256 variant was tried and dropped: ACO gives it 128 VGPR, over the contract's 64)
+    struct ptq1_tile_entry { uint32_t m, order; };
+    std::vector<ptq1_tile_entry> ptq1_pf_tiletab;
+    // F1 (GGML_VK_POLARIS_MMAT=1, ..._MMAT_GLU=1): multi-matrix GEMV
+    bool ptq1_mm_enabled = false;
+    bool ptq1_mm_glu = false;
+    bool ptq1_mm_fwht = false;   // F3b (GGML_VK_POLARIS_EPI_FWHT=1, needs MMAT_GLU)
+    vk_pipeline pipeline_ptq1_glu_fwht;
+    vk_pipeline pipeline_ptq1_mm_shfl;
+    vk_pipeline pipeline_ptq1_mm[GGML_VK_PTQ1_X4_MAX_COLS];   // index = NUM_COLS - 1 (LDS kernels)
+    vk_pipeline pipeline_ptq1_mm_reduce;
+    // F2-MMAT (patch 1016): the multi-matrix GEMV with the split-K tail (no reduce_mm dispatch, no barrier). GGML_VK_POLARIS_MMAT_TAIL=0 disables.
+    bool ptq1_mm_tail_enabled = false;
+    vk_pipeline pipeline_ptq1_mm_tail_shfl;
+    vk_pipeline pipeline_ptq1_mm_tail[GGML_VK_PTQ1_X4_MAX_COLS];   // index = NUM_COLS - 1 (LDS kernels)
+    // F2 (patch 1010, GGML_VK_POLARIS_TAIL=1): split-K without the reduce dispatch (docs/arch/fusion-design.md section 2). Pipelines exist only when enabled.
+    bool polaris_tail_enabled = false;
+    bool polaris_tail_percol = false;     // MC2 (patch 1024) GGML_VK_POLARIS_TAIL_PERCOL=1: per-(gy, column) counters in the tail for ne11 = 2..4 (needs TAIL_MAXCOLS >= ne11)
+    uint32_t polaris_tail_max_cols = 1;   // GGML_VK_POLARIS_TAIL_MAXCOLS (default 1): the tail (F2 and F2-MMAT) only for ne11 <= this; N>1 (MTP verify, pp) keeps gemv + reduce (00e-400: tail hurts N>1)
+    bool polaris_tail_verbose = false;
+    bool polaris_tail_check   = false;   // GGML_VK_POLARIS_TAIL_CHECK=1: after every synchronize, read the counters back and abort if any is not zero
+    uint32_t polaris_tail_neg_mode = 0;  // GGML_VK_POLARIS_TAIL_NEG (debug, negative tests for TAIL_CHECK): 1 = the last workgroup does not reset its counter; 2 = counters are reused without a barrier
+    uint64_t polaris_tail_arena_bytes = 0;   // partials arena size (GGML_VK_POLARIS_TAIL_ARENA_MB, default 32)
+    // MC1 (patch 1025, GGML_VK_POLARIS_LUT243=1): workgroup-shared 243-entry LUT kernels for ne11 = 2..4 (index = NUM_COLS - 2). Pipelines exist only when enabled.
+    bool polaris_lut243 = false;
+    vk_pipeline pipeline_ptq1_x4_l243[3];
+    vk_pipeline pipeline_ptq1_x4_l243_tail[3];
+    vk_pipeline pipeline_ptq1_mm_l243[3];
+    vk_pipeline pipeline_ptq1_mm_l243_tail[3];
+    // V16 (patch 1074, GGML_VK_POLARIS_V16=1 (F2) | f1 (F1), default OFF; docs/arch/mtp-verify-v2.md S10.4): integer-table GEMV with L16 activations quantised in the kernel, ne11 = 1..4 (index = ne11 - 1), one split-K plan
+    // (the plan of N = 1) for every N, 128 row groups (512 rows) per workgroup. Pipelines exist only when enabled.
+    bool polaris_v16 = false;
+    bool polaris_ninv = false;          // patch 1071: N-invariant RMS_NORM order (add_rms partials off); default on with V16, GGML_VK_POLARIS_NINV=0 disables
+    bool polaris_ninv_fa = false;       // patch 1071b: FA split-K plan of N=1 for neq1 <= 4; default = polaris_ninv, GGML_VK_POLARIS_NINV_FA=0 disables
+    bool polaris_v16_log = false;       // GGML_VK_POLARIS_V16_LOG=1: log each distinct V16 dispatch once (dispatch proof + plan)
+    uint32_t polaris_v16_grgw = 128;    // row groups (4 rows) per workgroup (V16_R = 2)
+    bool polaris_v16_n1 = false;        // patch 1074c: GGML_VK_POLARIS_V16_N1=1 -> ne11 = 1 also on V16 (TN-exact); default off: N=1 on the old kernel
+    bool polaris_v16_r4n1 = false;      // patch 1074b (F2): GGML_VK_POLARIS_V16_R4_N1=1 -> ne11 = 1 uses the V16_R = 4 kernels (256 row groups = 1024 rows per workgroup); default off
+    vk_pipeline pipeline_ptq1_x4_v16_r4, pipeline_ptq1_x4_v16_r4_tail, pipeline_ptq1_mm_v16_r4, pipeline_ptq1_mm_v16_r4_tail;
+    vk_pipeline pipeline_ptq1_x4_v16[4];
+    vk_pipeline pipeline_ptq1_x4_v16_tail[4];
+    vk_pipeline pipeline_ptq1_mm_v16[4];
+    vk_pipeline pipeline_ptq1_mm_v16_tail[4];
+    vk_pipeline pipeline_ptq1_x4_l32_shfl_tail;
+    vk_pipeline pipeline_ptq1_x4_l32_tail[GGML_VK_PTQ1_X4_MAX_COLS];   // index = NUM_COLS - 1
+    std::mutex ptq1_x4_mutex;
+    std::map<std::pair<const void *, uint64_t>, uint64_t> ptq1_x4_marked;   // (device buffer, byte offset) -> nbytes, tensors in the x4 layout
+    uint64_t ptq1_x4_marked_bytes = 0;
     vk_pipeline pipeline_fwht_signed_f32[GGML_VK_FWHT_NUM_SIZES];
+    vk_pipeline pipeline_fwht_signed_w256;   // Polaris R2 (GGML_VK_POLARIS_FWHT256): n = 1024, 256 lanes per row, wave64; null when off
+    vk_pipeline pipeline_rfw;                // Polaris F-1 RFW (GGML_VK_POLARIS_RFW=1): RMS_NORM(5120)*w + signs + FWHT-1024 in one dispatch; null when off
+    bool polaris_rfw = false;
+    bool polaris_rfw_verbose = false;        // GGML_VK_POLARIS_RFW=2: log the number of fused sites per graph
+    uint32_t polaris_rfw_max_rows = 4;       // GGML_VK_POLARIS_RFW_MAXN: fuse only graphs with at most this many tokens (decode + MTP verify; prefill reads each row 5x)
+    vk_pipeline pipeline_gdnout;             // Polaris F-2 GDN-OUT (GGML_VK_POLARIS_GDNOUT=1): RMS128*w + SwiGLU(z) + perm + signs + FWHT-1024 in one dispatch; null when off
+    bool polaris_gdnout = false;
+    bool polaris_gdnout_verbose = false;
     vk_pipeline pipeline_fwht_f32[GGML_VK_FWHT_NUM_SIZES];
     vk_pipeline pipeline_fwht_f16[GGML_VK_FWHT_NUM_SIZES];
     // rows a workgroup covers, chosen per width when the pipeline is built
@@ -955,6 +1083,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_cumsum_multipass1_f32;
     vk_pipeline pipeline_cumsum_multipass2_f32;
     vk_pipeline pipeline_argmax_f32;
+    vk_pipeline pipeline_argmax_exact_f32;   // Polaris 1057 (GGML_VK_POLARIS_GPU_ARGMAX=1): lowest-index tie rule, WG 1024
+    bool polaris_gpu_argmax = false;
+    bool polaris_fa_tail = false;           // Polaris 1059 (GGML_VK_POLARIS_FA_TAIL=1)
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
@@ -982,6 +1113,30 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     // [size_idx][kda] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2];
+    // Polaris (AMD GCN, GGML_VK_POLARIS_REST != 0): same shader reading the state from / writing it to the recurrent cache in place
+    bool polaris_rest_gdn = false;
+    bool polaris_rest_gdn_snap = false;  // in place also for K > 1 (MTP / n_rs_seq > 0): snapshots go straight to the cache planes
+    // Polaris F32 low-M GEMV (AMD GCN, wave64): GGML_VK_POLARIS_F32=0 disables; ..._VERBOSE=1 logs the Hadamard / GEMV routing; ..._MAX_ROWS caps M
+    bool polaris_f32_enabled = false;
+    bool polaris_f32_verbose = false;
+    uint32_t polaris_f32_max_rows = 256;
+    vk_pipeline pipeline_polaris_f32_gemv;
+    // MC3 (patch 1026): the same kernel with NUM_COLS = 2..4 activation columns (GGML_VK_POLARIS_LOWM_NC = max columns, default 1 = off); index = NUM_COLS - 2
+    uint32_t polaris_f32_max_cols = 1;
+    vk_pipeline pipeline_polaris_f32_gemv_nc[3];
+    bool ptq1_wgs_table_nc = false;   // MC3: GGML_VK_POLARIS_WGS_TABLE_NC=1 applies the ne11 == 1 target-WG table to ne11 = 2..4 too
+    bool ptq1_w72_n1 = false;         // W72N1: GGML_VK_POLARIS_W72_N1=1 forces the lut32 GEMV target WGs to 72 for ne11 == 1 ONLY (N >= 2 keeps its plan)
+    vk_pipeline pipeline_gated_delta_net_ip[4][2];
+    vk_pipeline pipeline_gdn_b_ip;      // patch 1007: bit-exact 16 lanes/column in-place GDN for S_V = 128, KDA = 0 (default on, GGML_VK_POLARIS_GDN2=0 disables)
+    vk_pipeline pipeline_gdn_raw;       // Polaris F-4 (patch 1036, GGML_VK_POLARIS_GDNRAW=1): S_V = 128 / KDA = 0 GDN shaders that compute the gates from the raw projections (alpha, beta, dt_bias, A)
+    vk_pipeline pipeline_gdn_ip_raw;    //   in-place variant of the generic shader
+    vk_pipeline pipeline_gdn_b_ip_raw;  //   design B variant
+    bool polaris_gdnraw = false;
+    bool polaris_gdnraw_verbose = false;
+    vk_pipeline pipeline_gdnconv;       // Polaris F-3 GDN-CONV v2 (patch 1035, GGML_VK_POLARIS_GDNCONV=1): GET_ROWS + CONCAT + CPY + SSM_CONV + SILU + L2_NORM of a GDN layer in one dispatch; null when off
+    bool polaris_gdnconv = false;
+    bool polaris_gdnconv_verbose = false;
+    uint32_t polaris_gdnconv_maxn = 4;
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
     vk_pipeline pipeline_ssm_conv_f32;
@@ -1007,6 +1162,8 @@ struct vk_device_struct {
     bool fa_sparse_compact_use_subgroups;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
+    vk_pipeline pipeline_fa2_q8_w64;   // Polaris FA decode v2 (1100): fa_dec_q8_w64, KV q8_0
+    vk_pipeline pipeline_fa2_f16_w64;  // same shader, KV f16
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     vk_pipeline pipeline_count_experts;
 
@@ -1244,6 +1401,27 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    // F2 (patch 1010): arenas of the split-K tail. Every GEMV call takes its own range of polaris_part (256 B aligned) and of polaris_cnt (counters 64 B apart);
+    // both offsets go back to 0 on every compute barrier (ggml_vk_sync_buffers) and after every synchronize (fence wait). polaris_cnt is zeroed at creation and
+    // stays zero between uses: the last workgroup of each block resets its counter.
+    vk_buffer polaris_part, polaris_cnt;
+    uint64_t polaris_part_off {}, polaris_cnt_off {};
+    uint64_t polaris_stat_barriers {}, polaris_stat_tails {}, polaris_stat_fallbacks {};
+    ggml_backend_buffer_t ptq1_x4_scratch {};  // ggml-layout copy of one repacked tensor, for the non-GEMV readers (and the IBCH repack of F3)
+    uint64_t ptq1_x4_scratch_bytes {};
+    std::vector<ggml_backend_buffer_t> ptq1_x4_scratch_retired;   // outgrown scratch buffers: may still be referenced by recorded command buffers, freed with the context
+    ggml_backend_buffer_t ptq1_yq_scratch {};                     // patch 1044: int8 activation pairs / scales / init terms of the P1-S / P1-L (one matmul at a time)
+    uint64_t ptq1_yq_scratch_bytes {};
+    std::vector<ggml_backend_buffer_t> ptq1_yq_scratch_retired;
+    // patch 1130: what the single yq scratch slot currently holds (the prep of src1 `t`). Valid only inside one graph recording; any node that may write the
+    // bytes of `t`, any other prep, any scratch reallocation and every graph start clear it.
+    struct ptq1_yq_key_t {
+        const ggml_tensor * t {};
+        ggml_backend_buffer_t scratch {};
+        uint64_t ne11 {}, K {}, nb1 {}, nbytes {};
+        uint32_t mode {};
+        bool valid {};
+    } ptq1_yq_key;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
@@ -1298,9 +1476,41 @@ struct ggml_backend_vk_context {
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_fwht_signed {};
+    bool fused_rfw {};                // F-1: nodes i..i+4 = RMS_NORM, MUL(w), MUL(signs), RESHAPE, MUL_MAT(hadamard 1024) in one dispatch
+    uint32_t fused_ptq1_mm {};        // F1: nodes i .. i+n-1 are PTQ1_0 MUL_MATs on the same activation (one multi-matrix dispatch); 0 = none
+    bool fused_ptq1_mm_fwht {};       // F3b: nodes i..i+5 = gate, up, GLU, MUL(signs), RESHAPE, MUL_MAT(hadamard) run as gemv + glu_fwht epilogue
+    bool fused_ptq1_mm_glu {};        // F1: the SwiGLU that consumes members 0 and 1 follows them and is folded into the reduce
+    bool fused_polaris_f32_pair {};   // nodes i and i+1 are two small F32 MUL_MATs on the same activation (one dispatch)
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_gdnout {};             // F-2: nodes i..i+10 = RMS_NORM, MUL(w), GLU, RESHAPE, RESHAPE, PERMUTE, CONT, RESHAPE, MUL(signs), RESHAPE, MUL_MAT(hadamard)
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+
+    // Polaris: GATED_DELTA_NET nodes whose GET_ROWS (state gather) and CPY (state write-back) are elided; filled per graph
+    struct vk_gdn_inplace {
+        const ggml_tensor * cache;  // 2D view of the whole per-layer recurrent cache (src0 of the elided GET_ROWS)
+        const ggml_tensor * idx;    // I32 row index (src1 of the elided GET_ROWS)
+        const ggml_tensor * out;    // cache row view the final state goes to (src1/dst of the elided CPY)
+    };
+    std::unordered_map<const ggml_tensor *, vk_gdn_inplace> gdn_inplace;
+    std::set<const ggml_tensor *> gdn_inplace_skip;
+
+    // Polaris F-3 GDN-CONV v2 (patch 1035): one fused group per GATED_DELTA_NET layer; filled per graph by ggml_vk_gdnconv_scan
+    struct vk_gdnconv {
+        const ggml_tensor * cache;   // 2D view of the whole per-layer conv cache (src0 of the GET_ROWS)
+        const ggml_tensor * idx;     // I32 row index (src1 of the GET_ROWS)
+        const ggml_tensor * x;       // TRANSPOSE of the qkv projection (src1 of the CONCAT)
+        const ggml_tensor * w;       // conv kernel [4, conv_ch]
+        const ggml_tensor * silu;    // SILU output [conv_ch, n_t] (only the v channels are written)
+        const ggml_tensor * l2;      // L2_NORM output [128, 2 * n_k, n_t] (q and k heads)
+        const ggml_tensor * out[4];  // cache row view of every conv-state CPY
+        uint32_t s_idx[4];           // first element of the CPY window inside [s0 s1 s2 x0 x1 x2 x3]
+        uint32_t K;                  // number of CPYs
+        float eps;
+    };
+    std::unordered_map<const ggml_tensor *, vk_gdnconv> gdnconv;   // keyed by the anchor node (the L2_NORM)
+    std::set<const ggml_tensor *> gdnconv_skip;                    // group nodes that run inside the anchor dispatch
+    std::set<const ggml_tensor *> gdnconv_member;                  // skip + anchors (no other fusion may swallow them)
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

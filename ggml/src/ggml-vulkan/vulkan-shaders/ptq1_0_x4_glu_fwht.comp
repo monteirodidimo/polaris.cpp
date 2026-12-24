@@ -1,0 +1,95 @@
+#version 450
+// F3b (docs/arch/fusion-design.md 4.3): epilogue of the gate+up multi-matrix GEMV (ptq1_0_x4_gemv_lut32.comp, POLARIS_MM, F1-GLU). Replaces ptq1_0_x4_reduce_mm (GLU)
+// + the signed FWHT dispatch: one 256-lane workgroup per 1024-row segment (= one FWHT row of fwht.comp, N = 1024) and column.
+//   sg/su = split-K sums in slice order (same as the reduce), g = sg / (1.0f + exp(-sg)) * su (expression of swiglu.comp / reduce_mm),
+//   v = (g * signs[...]) * scale (form of fwht.comp FWHT_SIGNED), then the 10 butterfly stages in the order of fwht.comp: bit 0 -> 9.
+// Lane t (0..255) owns rows e = 4t + r (r = 0..3), i.e. exactly the partial vec4 rg = gy*256 + t of the GEMV. Stage bits: 0,1 = r (registers), 2..7 = lane bit (shuffle xor),
+// 8,9 = wave bits (LDS). lo = a + b, hi = a - b at every stage, so the result is bit-identical to the standalone fwht_signed_f32 pass.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0, std430) readonly buffer P { vec4 part4[]; };
+layout(binding = 1, std430) readonly buffer S { float data_s[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+layout(push_constant) uniform PC {
+    uint n_rg;          // n_rows / 4
+    uint n_slices;
+    uint p_off_g4;      // partials of gate / up (vec4 units)
+    uint p_off_u4;
+    uint signs_offset;
+    uint signs_ne;
+    uint segs_per_col;  // n_rows / 1024
+    uint pad0;
+    float scale;        // 1 / sqrt(1024), computed on the host exactly as ggml_vk_fwht_signed does
+    uint pad1, pad2, pad3;
+} pc;
+#ifndef GLU_LOWREG
+#define GLU_LOWREG 0
+#endif
+shared float F[1024];
+void main() {
+    const uint t   = gl_LocalInvocationID.x;
+    const uint gy  = gl_WorkGroupID.x;
+    const uint col = gl_WorkGroupID.y;
+    const uint rg  = gy * 256u + t;
+    const uint bg  = pc.p_off_g4 + col * pc.n_slices * pc.n_rg + rg;
+    const uint bu  = pc.p_off_u4 + col * pc.n_slices * pc.n_rg + rg;
+    vec4 sg = vec4(0.0), su = vec4(0.0);
+    uint i = 0u;
+#if GLU_LOWREG
+    for (; i + 2u <= pc.n_slices; i += 2u) {   // G2: 2 slices per step (4 loads in flight instead of 8), same per-chain order
+        const vec4 g0 = part4[bg + (i + 0u) * pc.n_rg], g1 = part4[bg + (i + 1u) * pc.n_rg];
+        const vec4 u0 = part4[bu + (i + 0u) * pc.n_rg], u1 = part4[bu + (i + 1u) * pc.n_rg];
+        sg += g0; sg += g1;
+        su += u0; su += u1;
+    }
+#else
+    for (; i + 4u <= pc.n_slices; i += 4u) {   // loads batched, additions strictly in slice order
+        const vec4 g0 = part4[bg + (i + 0u) * pc.n_rg], g1 = part4[bg + (i + 1u) * pc.n_rg], g2 = part4[bg + (i + 2u) * pc.n_rg], g3 = part4[bg + (i + 3u) * pc.n_rg];
+        const vec4 u0 = part4[bu + (i + 0u) * pc.n_rg], u1 = part4[bu + (i + 1u) * pc.n_rg], u2 = part4[bu + (i + 2u) * pc.n_rg], u3 = part4[bu + (i + 3u) * pc.n_rg];
+        sg += g0; sg += g1; sg += g2; sg += g3;
+        su += u0; su += u1; su += u2; su += u3;
+    }
+#endif
+    for (; i < pc.n_slices; ++i) {
+        sg += part4[bg + i * pc.n_rg];
+        su += part4[bu + i * pc.n_rg];
+    }
+    const uint seg = col * pc.segs_per_col + gy;
+    const uint sb  = pc.signs_offset + ((seg * 1024u) % pc.signs_ne) + 4u * t;
+    float v[4];
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const float a = sg[r];
+        const float g = a / (1.0f + exp(-a)) * su[r];
+        v[r] = g * data_s[sb + r] * pc.scale;
+    }
+    // stages 0, 1: registers
+    {
+        float x = v[0], y = v[1]; v[0] = x + y; v[1] = x - y;
+        x = v[2]; y = v[3]; v[2] = x + y; v[3] = x - y;
+        x = v[0]; y = v[2]; v[0] = x + y; v[2] = x - y;
+        x = v[1]; y = v[3]; v[1] = x + y; v[3] = x - y;
+    }
+    // stages 2..7: lane bits (wave64)
+    const uint l = gl_SubgroupInvocationID;
+    [[unroll]] for (uint h = 1u; h < 64u; h <<= 1) {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const float val  = v[r];
+            const float val2 = subgroupShuffleXor(val, h);
+            v[r] = (l & h) == 0u ? val + val2 : val2 - val;
+        }
+    }
+    // stages 8, 9: wave bits through LDS (element e = 4t + r)
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) F[4u * t + r] = v[r];
+    barrier();
+    float u[4];
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) u[j] = F[(j << 8) | t];
+    {
+        float x = u[0], y = u[1]; u[0] = x + y; u[1] = x - y;
+        x = u[2]; y = u[3]; u[2] = x + y; u[3] = x - y;
+        x = u[0]; y = u[2]; u[0] = x + y; u[2] = x - y;
+        x = u[1]; y = u[3]; u[1] = x + y; u[3] = x - y;
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) data_d[seg * 1024u + (j << 8) + t] = u[j];
+}

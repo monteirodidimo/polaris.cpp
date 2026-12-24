@@ -5773,6 +5773,97 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET in place on a recurrent cache (Polaris decode path): GET_ROWS(cache, ids) -> RESHAPE -> GDN, the new state(s)
+// written back by one CPY of the snapshot view; the output is [new cache rows ; attention scores], so both halves are compared.
+struct test_gated_delta_net_inplace : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_tokens;
+    const int64_t K;
+    const int64_t cache_rows;
+    const int64_t k_heads; // heads of q / k (Bonsai: 16 against 48 value heads; neq1 < H)
+    int           n_init = 0;
+
+    ggml_tensor * cpy_node = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR6(head_count, head_size, n_tokens, K, cache_rows, k_heads);
+    }
+
+    test_gated_delta_net_inplace(int64_t head_count = 48, int64_t head_size = 128, int64_t n_tokens = 1, int64_t K = 1, int64_t cache_rows = 6, int64_t k_heads = 0)
+        : head_count(head_count), head_size(head_size), n_tokens(n_tokens), K(K), cache_rows(cache_rows), k_heads(k_heads > 0 ? k_heads : head_count) {}
+
+    bool run_whole_graph() override { return true; }
+    int n_eval() override { return 3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S_v = head_size;
+        const int64_t H   = head_count;
+        const int64_t D   = S_v * S_v * H;
+        const int64_t n_written = std::min<int64_t>(n_tokens, K);
+
+        // q / k are views of one joint tensor [q ; k ; v-slice] like the conv output of the model (row offsets not multiples of the head count)
+        const int64_t Hk = k_heads;
+        ggml_tensor * qkv   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S_v * (2 * Hk + 1), n_tokens, 1);
+        ggml_tensor * q     = ggml_view_4d(ctx, qkv, S_v, Hk, n_tokens, 1, S_v * sizeof(float), qkv->nb[1], qkv->nb[2], 0);
+        ggml_tensor * k     = ggml_view_4d(ctx, qkv, S_v, Hk, n_tokens, 1, S_v * sizeof(float), qkv->nb[1], qkv->nb[2], S_v * Hk * sizeof(float));
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, n_tokens, 1);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_tokens, 1);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_tokens, 1);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, cache_rows);
+        ggml_tensor * ids   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(v,     "v");
+        ggml_set_name(g,     "g");
+        ggml_set_name(beta,  "beta");
+        ggml_set_name(ids,   "ids");
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        ggml_tensor * state = ggml_get_rows(ctx, cache, ids);
+        state = ggml_reshape_4d(ctx, state, S_v, S_v, H, 1);
+        ggml_tensor * gdn = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+
+        const size_t esz = ggml_element_size(gdn);
+        ggml_tensor * attn = ggml_view_1d(ctx, gdn, S_v * H * n_tokens, 0);
+        ggml_tensor * snap = ggml_view_3d(ctx, gdn, D, 1, n_written, D * esz, D * esz, S_v * H * n_tokens * esz);
+        // destination: the K planes of the cache (rows 0..n_written-1, plane stride = one cache row)
+        ggml_tensor * dst  = ggml_view_3d(ctx, cache, D, 1, n_written, cache->nb[1], cache->nb[1], 0);
+        ggml_tensor * cpy  = ggml_cpy(ctx, snap, dst);
+        cpy_node = cpy;
+
+        ggml_tensor * st_out = ggml_reshape_1d(ctx, ggml_cont(ctx, cpy), D * n_written);
+        ggml_tensor * at_out = ggml_reshape_1d(ctx, ggml_cont(ctx, attn), S_v * H * n_tokens);
+        return ggml_concat(ctx, st_out, at_out, 0);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_INPLACE";
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node }; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else if (strcmp(t->name, "ids") == 0) {
+                // read row 1 + n, written back to rows 0..n_written-1 (disjoint from the read row except for n_init % ... == 0)
+                const int32_t row = n_init % 2 == 0 ? 0 : 1 + n_init % (int32_t)(cache_rows - 1);
+                ggml_backend_tensor_set(t, &row, 0, sizeof(row));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+        n_init++;
+    }
+};
+
 struct test_gated_delta_net_gathered_state : public test_case {
     const int64_t head_count;
     const int64_t head_size;
@@ -8427,6 +8518,12 @@ struct test_concat : public test_case {
 
             b = ggml_view_4d(ctx, b, ne_b[0], ne_b[1], ne_b[2], ne_b[3], b->nb[1], b->nb[2], b->nb[3], 0);
             ggml_set_name(b, "view_of_b");
+        } else if (v & 16) {
+            // transposed src1 (patch 1023 P0-a): concat(conv_state, transpose(qkv))
+            ggml_tensor * b0 = ggml_new_tensor_4d(ctx, type, ne_b[1], ne_b[0], ne_b[2], ne_b[3]);
+            ggml_set_name(b0, "b0");
+            b = ggml_transpose(ctx, b0);
+            ggml_set_name(b, "transpose_of_b");
         } else {
             b = ggml_new_tensor(ctx, type, 4, ne_b.data());
             ggml_set_name(b, "b");
@@ -12763,6 +12860,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // polaris 1006: prefill mul_mm shapes (K = 17408 = ffn_down, K = 6144, partial row tiles, n at/above the 9-column cut-off, ragged n)
+    for (auto mnk : std::vector<std::array<int64_t, 3>>{{5120, 72, 17408}, {5120, 16, 6144}, {132, 9, 5120}, {132, 16, 1024}, {260, 65, 5120}, {1024, 130, 6144}, {384, 512, 5120}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, mnk[0], mnk[1], mnk[2], {1, 1}, {1, 1}));
+    }
+    // polaris 1040 (P1-F, GGML_VK_POLARIS_PF2): borders of the 128 x 64 tile (partial row tile, ragged / multi-tile n) and the longest K
+    for (auto mnk : std::vector<std::array<int64_t, 3>>{{132, 9, 17408}, {132, 65, 5120}, {132, 130, 5120}, {1028, 65, 6144}, {5120, 130, 5120}, {260, 513, 1024}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, mnk[0], mnk[1], mnk[2], {1, 1}, {1, 1}));
+    }
     // PTQ1_0 at 9-16 rows (the mul_mm cut-off on Metal) and a row count that is not a multiple of the 4-row group
     for (int64_t n = 9; n <= 16; ++n) {
         for (int64_t k : {1024, 5120}) {
@@ -13542,6 +13647,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // transposed src1 (hybrid DeltaNet conv state: concat(state[3,C], transpose(qkv[C,N])))
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 10240, 1, 1}, 512, 0, 16));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 10240, 1, 1}, 1, 0, 16));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 37, 2, 3}, 70, 0, 16));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 31, 1, 1}, 33, 0, 16));
+
     // few long rows, which backends may split across workgroups
     for (int dim : { 0, 1 }) {
         test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {98304, 8, 1, 1}, dim == 0 ? 288 : 2, dim, 0));
@@ -13923,6 +14034,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int kv : {512, 1024}) {
             for (int nb : {1, 3, 8, 32, 63, 64, 65, 128, 512}) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV));
+            }
+        }
+    }
+
+    // Polaris FA decode v2 (1100/1101, GGML_VK_POLARIS_FA2=1): Bonsai 27B decode/MTP shapes with q8_0 and f16 KV; kv > 256 exercises split-K.
+    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t kv : {256, 4096, 16384}) {
+            for (int64_t nb : {1, 2, 3, 4}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
             }
         }
     }
@@ -14359,6 +14479,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_gated_delta_net_gathered_state());
+    // Polaris decode path (in place on the recurrent cache): Bonsai shape 48 x 128, decode (K = 1) and MTP verify (n_tokens, K = 2..4)
+    for (int64_t nt : {1, 2, 3, 4, 8}) {
+        for (int64_t K : {1, 2, 3, 4}) {
+            test_cases.emplace_back(new test_gated_delta_net_inplace(48, 128, nt, K));
+        }
+    }
+    test_cases.emplace_back(new test_gated_delta_net_inplace(16, 128, 1, 1));
+    // Bonsai geometry: 16 q/k heads (neq1 = 16) against 48 value heads, q / k taken as views of a joint tensor
+    for (int64_t nt : {1, 3, 8, 64}) {
+        test_cases.emplace_back(new test_gated_delta_net_inplace(48, 128, nt, nt > 4 ? 1 : (nt == 1 ? 1 : 3), 6, 16));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_inplace(4, 128, 3, 3));
     test_cases.emplace_back(new test_gated_delta_net_gathered_state(32, 128, 3));
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
@@ -14593,6 +14725,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         // same sweep for PTQ1_0
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 5120, n, 17408, {1, 1}, {1, 1}));
+    }
+
+    // polaris 1006: PTQ1_0 prefill shapes of the 27B (ubatch 512 and 2048): mul_mm vs GEMV/mul_mat
+    for (int n : {512, 2048}) {
+        for (auto mk : std::vector<std::array<int64_t, 2>>{{17408, 5120}, {5120, 17408}, {10240, 5120}, {5120, 6144}, {6144, 5120}, {1024, 5120}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
+        }
+    }
+
+    // polaris 1069 (P1-L16 microbench): the 27B prefill shapes the list above lacks (attn_q / attn_output 5120 x 5120, the output head) at ubatch 512
+    for (auto mk : std::vector<std::array<int64_t, 2>>{{5120, 5120}, {248320, 5120}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, mk[0], 512, mk[1], {1, 1}, {1, 1}));
     }
 
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
@@ -14929,6 +15073,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (auto mk : std::vector<std::array<int64_t, 2>>{{15360, 3840}, {3840, 15360}, {4096, 3840}, {2048, 3840}, {3840, 4096}}) {
         for (int64_t n : {1, 2, 4, 8, 16}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
+        }
+    }
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {  // Polaris 1009: Bonsai decode (nb=1) and MTP verify (nb=3), real cache layout, q8_0 and q4_0 KV
+        for (int64_t kv : {4096, 16384, 32768}) {
+            for (int64_t nb : {1, 3}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}));
+            }
         }
     }
     for (int64_t kv : {16384, 49152}) {  // ARC-LAB: Bonsai 27B decode / MTP verify on a q4_0 cache

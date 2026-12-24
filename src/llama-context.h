@@ -15,6 +15,7 @@
 
 #include <array>
 #include <map>
+#include <set>
 #include <vector>
 
 struct llama_model;
@@ -480,6 +481,26 @@ private:
     };
     std::map<uint32_t, mtp_chain_entry> mtp_chain_cache;
     mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens);
+
+    // Polaris 1075 (LLAMA_POLARIS_SHAPE_CACHE=1|2): the same per-shape sched + graph cache for the regular decode path
+    // (1: MTP draft context; 2: also the target context for n_tokens <= LLAMA_POLARIS_SHAPE_CACHE_MAXTOK), so a context
+    // that alternates batch sizes does not rebuild + realloc the graph on every call. Output is bit-identical.
+    struct polaris_shape_entry {
+        mtp_chain_entry e;
+        size_t          bytes = 0;
+    };
+    std::map<uint32_t, polaris_shape_entry> polaris_shape_cache;
+    std::set<uint32_t>                      polaris_shape_denied;   // shapes that would blow LLAMA_POLARIS_SHAPE_CACHE_MB
+    size_t                                  polaris_shape_bytes = 0;
+    polaris_shape_entry * polaris_shape_entry_for(uint32_t n_tokens, bool & fresh);
+
+    // LLAMA_POLARIS_GRAPH_STATS=1 (also on with the cache): graph reuse/rebuild counts of process_ubatch, per context
+    struct polaris_graph_stats {
+        uint64_t                   n = 0, reused = 0, n_tot = 0, reused_tot = 0;
+        std::map<std::string, int> miss;
+        void report(const char * tag, bool final_);
+    };
+    polaris_graph_stats polaris_gs;
     uint32_t                mtp_chain_n_out = 0;
 
     // ARC-LAB: LLAMA_MTP_DRAFT_TIMING=1: per chain decode, whether its cached graph was reused (else why not) and the

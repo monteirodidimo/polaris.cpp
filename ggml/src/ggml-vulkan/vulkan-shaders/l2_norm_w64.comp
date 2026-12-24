@@ -1,0 +1,43 @@
+#version 450
+// P0-c (patch 1023): L2_NORM for short rows (ne00 <= 256): one wave64 per row. Bit-exact with l2_norm.comp (same summation tree).
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#include "generic_unary_head.glsl"
+#include "types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
+    const uint d_base = get_doffset() + dst_idx(row * p.ne10);
+
+    precise float x0 = tid        < p.ne00 ? data_a[a_base + (tid       )*p.nb00] : 0.0;
+    precise float x1 = tid +  64u < p.ne00 ? data_a[a_base + (tid +  64u)*p.nb00] : 0.0;
+    precise float x2 = tid + 128u < p.ne00 ? data_a[a_base + (tid + 128u)*p.nb00] : 0.0;
+    precise float x3 = tid + 192u < p.ne00 ? data_a[a_base + (tid + 192u)*p.nb00] : 0.0;
+    precise float q0 = x0 * x0;
+    precise float q1 = x1 * x1;
+    precise float q2 = x2 * x2;
+    precise float q3 = x3 * x3;
+    precise float u0 = q0 + q2;
+    precise float u1 = q1 + q3;
+    precise float sum = u0 + u1;
+    [[unroll]] for (uint s = 32; s > 0; s >>= 1) {
+        precise float other = subgroupShuffle(sum, (tid + s) & 63u);
+        sum = sum + other;
+    }
+    sum = subgroupShuffle(sum, 0u);
+
+    const float scale = 1.0f / max(sqrt(sum), float(p.param1));
+
+    [[unroll]] for (uint i0 = tid, idx = 0; idx < 4; i0 += 64, ++idx) {
+        if (i0 < p.ne00) {
+            data_d[d_base + i0*p.nb10] = D_TYPE(scale * float(data_a[a_base + i0*p.nb00]));
+        }
+    }
+}

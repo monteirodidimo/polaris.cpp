@@ -1,0 +1,166 @@
+#version 450
+// polaris.cpp (patch 1044, docs/arch/prefill-p1-gemm.md S4 + apendice C): PTQ1_0 prefill GEMM "P1-S" for AMD GCN4 / gfx803 (wave64, no dp4a, no fp16 ALU).
+// D[N x M] = Y[N x K] * W[M x K]^T with the activation quantized to int8 per (token, 128-k block) by ptq1_0_pf_yq.comp, and TWO MACs per v_mad_u32_u24 (SWAR):
+//   w' = w + 1 in {0,1,2} (decoded once per WG into LDS as u8), pair a = y'(2p) | y'(2p+1) << 16 (24 bits, wave-uniform, read through SMEM),
+//   acc += w' * a accumulates both tokens in the two 16-bit halves; the shifts (w' = w + 1, y' = y + 128) are removed exactly by the init
+//   acc = (16384 - 128 sum(w')) * 65537 + yc[...], with yc = 16384 * 65537 - (sum y'0 + sum y'1 << 16)  (all mod 2^32, so field overflow is harmless).
+//   Window = one 128-k PTQ1_0 block: F = sext16(acc) / (acc - F0) >> 16 are the exact int dot products; out += F * (d[row] * s[token, block]) in fp32 (pf8_flush).
+// NOT bit-exact with ptq1_0_pf (the activation is rounded to int8): opt-in, GGML_VK_POLARIS_PF_INT8=1 (judged end to end, D-25b).
+// One WG = 8 waves (512 threads) = 128 rows x 128 tokens; wave w owns the 16 tokens of group pg = tn * 8 + w; lane l owns rows m0 + l and m0 + 64 + l (RL = 2).
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_GOOGLE_include_directive : enable
+#include "ptq1_0_pf_s8.glsl"
+
+#define NWAVE 8
+#define RL 2u
+#define NP 8u
+#define BM 128u
+#define BK 128u
+#ifndef KU
+#define KU 4u
+#endif
+
+layout(local_size_x = NWAVE * 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly restrict buffer W  { uint w1[]; };    // IBCH: w1[((ib*7 + word) * n_rg + rg) * 4 + (row & 3)]
+layout(binding = 1) readonly restrict buffer YQ { uint yq[]; };    // [pg][K][NP]
+layout(binding = 2) readonly restrict buffer YS { float ys[]; };   // [pg][nb][16]
+layout(binding = 3) readonly restrict buffer YC { uint yc[]; };    // [pg][nb][NP]
+layout(binding = 4) writeonly restrict buffer D { float d1[]; };   // [token][stride_d]
+
+layout(push_constant) uniform PC {
+    uint M;          // weight rows (= dst ne0), multiple of 4
+    uint N;          // tokens (= dst ne1)
+    uint nb;         // K / 128
+    uint stride_d;   // floats between tokens in D
+    uint tiles_n;    // ceil(N / 128)
+    uint tiles_m;    // ceil(M / 128)
+    uint order;      // 0: token tile fastest, 1: row tile fastest
+    uint ng;         // groups of 16 tokens prepared (>= tiles_n * 8), host bookkeeping
+} pc;
+
+shared uint8_t Ws[BK * BM];     // [k][row], w' = w + 1, 16 KB
+shared uint    Wsum[4u * BM];   // partial sums of w' per row (4 decode parts)
+shared float   Wd[BM];          // weight scale per row for the current block
+
+// trit plane P of two bytes (16-bit fields): trits in bits 0..1 and 16..17
+uint dec2(const uint x2, const uint P) {
+    const uint q = (x2 * P) & PF8_MASK;
+    return ((q * 3u) >> 8u) & 0x00030003u;
+}
+uint pw3(const uint n) { return n == 0u ? 1u : (n == 1u ? 3u : (n == 2u ? 9u : (n == 3u ? 27u : 81u))); }
+void put4(const uint k0, const uint row, const uint te, const uint to) {   // bytes j0..j3 = k0..k0+3
+    Ws[(k0 + 0u) * BM + row] = uint8_t(te);
+    Ws[(k0 + 1u) * BM + row] = uint8_t(to);
+    Ws[(k0 + 2u) * BM + row] = uint8_t(te >> 16u);
+    Ws[(k0 + 3u) * BM + row] = uint8_t(to >> 16u);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 63u;
+    const uint wv = subgroupBroadcastFirst(tid >> 6u);     // wave-uniform in the SGPR sense
+    const uint tile = gl_WorkGroupID.x;
+    const uint tn = pc.order == 0u ? tile % pc.tiles_n : tile / pc.tiles_m;
+    const uint tm = pc.order == 0u ? tile / pc.tiles_n : tile % pc.tiles_m;
+    const uint m0 = tm * BM;
+    const uint n_rg = pc.M >> 2u;
+    const uint K = pc.nb * 128u;
+    const uint pg = tn * NWAVE + wv;
+
+    // decode mapping: thread -> (row drow, part) ; part is uniform per wave (2 waves per part)
+    const uint drow = tid & 127u, part = tid >> 7u;
+    const uint grow = m0 + drow;
+    const bool aact = grow < pc.M;
+    const uint g_rg = grow >> 2u, g_rsub = grow & 3u;
+
+    float accf[RL * 2u * NP];
+    [[unroll]] for (uint i = 0u; i < RL * 2u * NP; ++i) accf[i] = 0.0;
+
+    // weight words of the next block, loaded one block ahead: x = qs word `part` (k = 16t + 4 part + j), y = qs word 4 + part (parts 0,1), z = word 6 (part 2)
+    uint x = 0u, y = 0u, z = 0u;
+    if (aact) {
+        x = w1[((part) * n_rg + g_rg) * 4u + g_rsub];
+        if (part < 2u) y = w1[((4u + part) * n_rg + g_rg) * 4u + g_rsub];
+        if (part == 2u) z = w1[((6u) * n_rg + g_rg) * 4u + g_rsub];
+    }
+
+    for (uint ib = 0u; ib < pc.nb; ++ib) {
+        const uint cx = x, cy = y, cz = z;
+        if (aact && ib + 1u < pc.nb) {
+            const uint b = (ib + 1u) * 7u;
+            x = w1[((b + part) * n_rg + g_rg) * 4u + g_rsub];
+            if (part < 2u) y = w1[((b + 4u + part) * n_rg + g_rg) * 4u + g_rsub];
+            if (part == 2u) z = w1[((b + 6u) * n_rg + g_rg) * 4u + g_rsub];
+        }
+        // ---------------- decode block ib of the 128 rows into LDS (u8 trits) ----------------
+        uint s = 0u;
+        {
+            const uint xe = cx & PF8_MASK, xo = (cx >> 8u) & PF8_MASK;
+            [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+                const uint te = dec2(xe, pw3(t)), to = dec2(xo, pw3(t));
+                s += te + to;
+                put4(16u * t + 4u * part, drow, te, to);                 // k = 16 t + 4 part + j
+            }
+        }
+        if (part < 2u) {
+            const uint ye = cy & PF8_MASK, yo = (cy >> 8u) & PF8_MASK;
+            [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+                const uint te = dec2(ye, pw3(t)), to = dec2(yo, pw3(t));
+                s += te + to;
+                put4(80u + 8u * t + 4u * part, drow, te, to);            // k = 80 + 8 t + 4 part + j
+            }
+        } else if (part == 2u) {                                          // word 6: qh0 | d_lo | qh1 | d_hi
+            const uint ze = cz & PF8_MASK;
+            [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                const uint te = dec2(ze, pw3(t));                         // k = 120 + 2 t + h
+                s += te;
+                Ws[(120u + 2u * t) * BM + drow] = uint8_t(te);
+                Ws[(121u + 2u * t) * BM + drow] = uint8_t(te >> 16u);
+            }
+            Wd[drow] = unpackHalf2x16(((cz >> 8u) & 0xFFu) | ((cz >> 16u) & 0xFF00u)).x;
+        }
+        Wsum[part * BM + drow] = (s & 0xFFFFu) + (s >> 16u);
+        barrier();
+
+        // ---------------- SWAR MAC: RL rows x NP token pairs per lane ----------------
+        uint acc[RL * NP];
+        const uint cb = pg * pc.nb + ib;
+        [[unroll]] for (uint r = 0u; r < RL; ++r) {
+            const uint row = r * 64u + lane;
+            const uint sw = Wsum[row] + Wsum[BM + row] + Wsum[2u * BM + row] + Wsum[3u * BM + row];
+            const uint rowterm = (0u - 128u * sw) * 65537u;
+            [[unroll]] for (uint p = 0u; p < NP; ++p) acc[r * NP + p] = rowterm + yc[cb * NP + p];
+        }
+        const uint yk = (pg * K + ib * 128u) * NP;
+        for (uint k = 0u; k < BK; k += KU) {
+            [[unroll]] for (uint kk = 0u; kk < KU; ++kk) {
+                uint w[RL];
+                [[unroll]] for (uint r = 0u; r < RL; ++r) w[r] = uint(Ws[(k + kk) * BM + r * 64u + lane]);
+                [[unroll]] for (uint p = 0u; p < NP; ++p) {
+                    const uint yv = yq[yk + (k + kk) * NP + p] & PF8_MASK;     // uniform -> s_buffer_load + s_and
+                    [[unroll]] for (uint r = 0u; r < RL; ++r) acc[r * NP + p] += w[r] * yv;
+                }
+            }
+        }
+        // ---------------- window epilogue ----------------
+        const uint sbase = cb * (2u * NP);
+        [[unroll]] for (uint r = 0u; r < RL; ++r) {
+            const float dr = Wd[r * 64u + lane];
+            [[unroll]] for (uint p = 0u; p < NP; ++p)
+                pf8_flush(acc[r * NP + p], dr, ys[sbase + 2u * p], ys[sbase + 2u * p + 1u], accf[r * 2u * NP + 2u * p], accf[r * 2u * NP + 2u * p + 1u]);
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint r = 0u; r < RL; ++r) {
+        const uint row = m0 + r * 64u + lane;
+        [[unroll]] for (uint j = 0u; j < 2u * NP; ++j) {
+            const uint tok = pg * (2u * NP) + j;
+            if (row < pc.M && tok < pc.N) d1[tok * pc.stride_d + row] = accf[r * 2u * NP + j];
+        }
+    }
+}
