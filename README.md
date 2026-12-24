@@ -22,13 +22,14 @@ CPU x86-64 com AVX2 + FMA (medido num Xeon E5-2680 v4).
 
 ### Números
 
-Ternary-Bonsai 2.5 27B PTQ1_0, 100% na GPU, RX 580 8GB. Medidos em 24/12/2026.
+Ternary-Bonsai 2.5 27B PTQ1_0, 100% na GPU, RX 580 8GB. Limite de potência de 115 W salvo indicação. Medidos em 24/12/2026
+no código do commit `986c3fae8` ou em builds anteriores.
 
 | Medida | tokens/s | Condição |
 |---|---|---|
-| Chat com MTP (n=1) | ~32 | alta aceitação do rascunho; varia com o texto e a amostragem |
+| Chat com MTP (n=1) | ~32 | 115 W; alta aceitação do rascunho; varia com o texto e a amostragem |
 | Geração (tg128) | ~20 | sem MTP, limite de 115 W |
-| Geração (tg128) | ~22 | sem MTP, limite de 145 W |
+| Geração (tg128) | ~22 | sem MTP, limite de 145 W (build anterior) |
 | Prefill (pp512) | ~133 | limite de 115 W |
 | Contexto | 32k | KV q8_0 |
 
@@ -52,9 +53,11 @@ _TBD: medição em andamento (mesma máquina e mesmo limite de potência)._
 git clone -b polaris https://github.com/monteirodidimo/polaris.cpp && cd polaris.cpp
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
   -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
-  -DCMAKE_C_FLAGS=-march=broadwell -DCMAKE_CXX_FLAGS=-march=broadwell
+  -DCMAKE_C_FLAGS=-march=broadwell -DCMAKE_CXX_FLAGS=-march=broadwell -DLLAMA_USE_PREBUILT_UI=OFF
 cmake --build build -j
 ```
+
+Com essa opção o servidor é compilado sem a interface web embutida (a API continua), como no CI e nos releases.
 
 ### Rodar
 
@@ -122,7 +125,7 @@ LLM inference for AMD Polaris GPUs (RX 470/480/570/580, gfx803): a fork of Prism
 kernels written for GCN4. Work in progress; optimizations are mostly opt-in through environment variables.
 
 Ternary-Bonsai 2.5 27B (PTQ1_0) on an RX 580 8GB: ~32 t/s chat with MTP (high draft acceptance), ~20 t/s tg128
-at 115 W (~22 at 145 W), ~133 t/s pp512 at 115 W, 32k context with q8_0 KV cache. PrismML comparison: TBD
+at 115 W (~22 at 145 W, earlier build), ~133 t/s pp512 at 115 W, 32k context with q8_0 KV cache. Measured at commit `986c3fae8` or earlier builds; power limit 115 W unless noted. PrismML comparison: TBD
 (measurement in progress). Still in development: prompt cache 2.0, per-phase power cap, wave-split attention v2.
 
 Verification: future `v*` releases carry build provenance (`gh attestation verify <file> --repo
