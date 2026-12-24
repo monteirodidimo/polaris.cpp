@@ -3,6 +3,8 @@
 #include "clip-model.h"
 #include "clip-graph.h"
 #include "models/models.h"
+#include "polaris-mm.h"
+#include "polaris-mm-disk.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -26,6 +28,9 @@
 #include <array>
 #include <functional>
 #include <float.h>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 struct clip_logger_state g_logger_state = {clip_log_callback_default, NULL};
 
@@ -158,6 +163,11 @@ struct clip_ctx {
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
     ggml_backend_buffer_ptr buf;
+    ggml_backend_buffer_ptr buf_repack;   // polaris 1162: Q8_0 weights in the CPU_REPACK buffer (POLARIS_MM_REPACK=1)
+    std::string polaris_model_path;      // polaris 1168: the mmproj file (disk cache key)
+    bool polaris_weights_host = false;   // polaris 1165: the encoder weights are in the pinned host buffer (compute on the GPU via op_offload)
+    struct ggml_threadpool * polaris_tp = nullptr; // polaris 1162: encoder thread pool (POLARIS_MM_CPUS)
+    std::string polaris_tp_key;
 
 
     int max_nodes = 8192;
@@ -176,6 +186,10 @@ struct clip_ctx {
 
     clip_ctx(clip_context_params & ctx_params) {
         flash_attn_type = ctx_params.flash_attn_type;
+        {   // polaris 1162: POLARIS_MM_FA=0|1 forces the encoder flash attention off/on independently of the text model (-fa)
+            const char * e = std::getenv("POLARIS_MM_FA");
+            if (e && *e) { flash_attn_type = std::atoi(e) ? CLIP_FLASH_ATTN_TYPE_ENABLED : CLIP_FLASH_ATTN_TYPE_DISABLED; }
+        }
         no_alloc = ctx_params.no_alloc;
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
@@ -3989,6 +4003,78 @@ struct clip_model_loader {
 
             // alloc memory and offload data
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+            // polaris 1165 (MM-STREAM): POLARIS_MM_WEIGHTS=vram|host|auto (default vram = upstream). host: the encoder weights live in the GPU
+            // device's pinned host buffer; the sched (op_offload=true, CPU backend last) runs every op with a weight on the GPU and copies the
+            // weight per split. auto: resident in VRAM when the free VRAM after the LLM covers weights + compute(cap) + margin, else host.
+            {
+                const char * e = std::getenv("POLARIS_MM_WEIGHTS");
+                std::string mode = (e && *e) ? e : "vram";
+                if (mode != "vram" && ctx_clip.backend != ctx_clip.backend_cpu) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(ctx_clip.backend);
+                    bool use_host = (mode == "host");
+                    if (mode == "auto") {
+                        size_t wbytes = 0;
+                        for (auto & t : tensors_to_load) { wbytes += ggml_nbytes(t); }
+                        const int cap_tok = hparams.custom_image_max_tokens > 0 ? hparams.custom_image_max_tokens : 1024;
+                        const size_t compute_est = (size_t) (cap_tok * 0.13 * 1048576.0); // ~0.117 MiB/token measured (67.5 MiB at 576, 120 MiB at 1024)
+                        const size_t margin = (size_t) polaris_mm::env_int("POLARIS_MM_VRAM_MARGIN_MB", 256) * 1048576ull;
+                        size_t mfree = 0, mtotal = 0;
+                        if (dev) { ggml_backend_dev_memory(dev, &mfree, &mtotal); }
+                        use_host = !(dev && mtotal > 0 && mfree >= wbytes + compute_est + margin);
+                        LOG_INF("%s: polaris 1165 auto: free VRAM %.0f MiB, need %.0f MiB (weights %.0f + compute(%d tok) %.0f + margin %.0f) -> %s\n", __func__,
+                                mfree / 1048576.0, (wbytes + compute_est + margin) / 1048576.0, wbytes / 1048576.0, cap_tok, compute_est / 1048576.0,
+                                margin / 1048576.0, use_host ? "host" : "resident");
+                    } else if (mode != "host") {
+                        LOG_WRN("%s: polaris 1165: unknown POLARIS_MM_WEIGHTS=%s (vram|host|auto), using vram\n", __func__, mode.c_str());
+                    }
+                    if (use_host) {
+                        ggml_backend_buffer_type_t hb = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+                        buft = hb ? hb : ggml_backend_get_default_buffer_type(ctx_clip.backend_cpu);
+                        const int split_mb = polaris_mm::env_int("POLARIS_MM_SPLIT_MB", 24);
+                        if (split_mb > 0) {
+                            ggml_backend_sched_set_offload_split_bytes(ctx_clip.sched.get(), (size_t) split_mb * 1048576ull);
+                        }
+                        LOG_INF("%s: polaris 1165: encoder weights in host buffer %s (%s), compute on %s via op_offload, split budget %d MiB\n", __func__,
+                                ggml_backend_buft_name(buft), hb ? "pinned" : "unpinned CPU fallback", ggml_backend_name(ctx_clip.backend), split_mb);
+                        ctx_clip.polaris_weights_host = true;
+                    }
+                }
+            }
+            // polaris 1162: POLARIS_MM_REPACK=1 (encoder on the CPU): the 2-D Q8_0 weights go to the CPU_REPACK buffer type with the
+            // exact (bit-identical to the vec_dot path) 4x8 AVX2 repack of 1085b; everything else (F16 ffn_down, F32, ...) stays in a normal buffer
+            // (a non-repackable weight inside a repack buffer would make the CPU backend reject its op)
+            if (ctx_clip.backend == ctx_clip.backend_cpu && polaris_mm::env_int("POLARIS_MM_REPACK", 0) != 0) {
+                ggml_backend_dev_t cdev = ggml_backend_get_device(ctx_clip.backend_cpu);
+                ggml_backend_reg_t creg = cdev ? ggml_backend_dev_backend_reg(cdev) : nullptr;
+                auto get_extra = creg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(creg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+                auto force_q80 = creg ? (void (*)(int)) ggml_backend_reg_get_proc_address(creg, "ggml_cpu_repack_q80_force") : nullptr;
+                ggml_backend_buffer_type_t rbuft = nullptr;
+                if (get_extra && force_q80) {
+                    for (ggml_backend_buffer_type_t * b = get_extra(cdev); b && *b; ++b) {
+                        if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) { rbuft = *b; }
+                    }
+                }
+                if (rbuft) {
+                    force_q80(1); // stays on: the repack buffer's supports_op re-checks it for every mul_mat
+                    std::vector<ggml_tensor *> elig;
+                    size_t total = 0;
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx_clip.ctx_data.get()); t; t = ggml_get_next_tensor(ctx_clip.ctx_data.get(), t)) {
+                        if (t->type == GGML_TYPE_Q8_0 && ggml_n_dims(t) == 2 && t->ne[0] % 32 == 0 && t->ne[1] % 4 == 0 && !t->data && !t->view_src) {
+                            elig.push_back(t);
+                            total += ggml_nbytes(t) + 128;
+                        }
+                    }
+                    if (!elig.empty()) {
+                        ctx_clip.buf_repack.reset(ggml_backend_buft_alloc_buffer(rbuft, total));
+                        if (ctx_clip.buf_repack) {
+                            ggml_backend_buffer_set_usage(ctx_clip.buf_repack.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                            ggml_tallocr ta = ggml_tallocr_new(ctx_clip.buf_repack.get());
+                            for (auto * t : elig) { ggml_tallocr_alloc(&ta, t); }
+                            LOG_INF("%s: polaris 1162: %zu Q8_0 weights in the exact 4x8 repack buffer (%.1f MiB)\n", __func__, elig.size(), total / 1048576.0);
+                        }
+                    }
+                }
+            }
             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
@@ -4005,7 +4091,7 @@ struct clip_model_loader {
                         throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    if (ggml_backend_buft_is_host(buft) && !(cur->buffer && ctx_clip.buf_repack && cur->buffer == ctx_clip.buf_repack.get())) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
@@ -4359,6 +4445,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
 
         if (loader.has_vision) {
             ctx_vision = new clip_ctx(ctx_params);
+            ctx_vision->polaris_model_path = fname;
             loader.load_hparams(ctx_vision->model, CLIP_MODALITY_VISION);
             loader.load_tensors(*ctx_vision);
             loader.init_ctx(*ctx_vision);
@@ -4427,6 +4514,7 @@ void clip_free(clip_ctx * ctx) {
     if (ctx == nullptr) {
         return;
     }
+    polaris_mm::clear_all();
     delete ctx;
 }
 
@@ -4960,7 +5048,51 @@ void clip_enc_state_free(clip_enc_state * state) {
     delete state;
 }
 
-bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+
+// polaris 1162: per-op timing of the encoder graph (POLARIS_MM_OPTIME=1)
+struct polaris_optime_state {
+    struct acc { double us = 0; long n = 0; double flops = 0; };
+    std::map<std::string, acc> m;
+    int64_t last = 0;
+    void dump(int n_thr) {
+        double tot = 0;
+        for (auto & kv : m) { tot += kv.second.us; }
+        std::vector<std::pair<std::string, acc>> v(m.begin(), m.end());
+        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.us > b.second.us; });
+        fprintf(stderr, "polaris-mm-op: threads=%d total=%.1f ms (sum of node times)\n", n_thr, tot / 1000.0);
+        for (auto & kv : v) {
+            fprintf(stderr, "polaris-mm-op: %-44s n=%-4ld %9.2f ms %5.1f%%", kv.first.c_str(), kv.second.n, kv.second.us / 1000.0, 100.0 * kv.second.us / (tot > 0 ? tot : 1));
+            if (kv.second.flops > 0) { fprintf(stderr, "  %7.1f GFLOP/s", kv.second.flops / kv.second.us / 1000.0); }
+            fprintf(stderr, "\n");
+        }
+    }
+};
+static bool polaris_optime_cb(struct ggml_tensor * t, bool ask, void * ud) {
+    if (ask) { return true; }
+    auto * st = (polaris_optime_state *) ud;
+    const int64_t now = ggml_time_us();
+    std::string key;
+    double flops = 0;
+    if (t->op == GGML_OP_MUL_MAT && t->src[0]) {
+        std::string nm = t->src[0]->name;
+        for (char & c : nm) { if (c >= '0' && c <= '9') { c = '#'; } }
+        // collapse digit runs
+        std::string nm2;
+        for (char c : nm) { if (!(c == '#' && !nm2.empty() && nm2.back() == '#')) { nm2.push_back(c); } }
+        key = std::string("MUL_MAT ") + ggml_type_name(t->src[0]->type) + " " + nm2;
+        flops = 2.0 * t->src[0]->ne[0] * t->src[0]->ne[1] * t->src[1]->ne[1] * t->src[1]->ne[2] * t->src[1]->ne[3];
+    } else if (t->op == GGML_OP_UNARY) {
+        key = std::string("UNARY ") + ggml_unary_op_name(ggml_get_unary_op(t));
+    } else {
+        key = ggml_op_name(t->op);
+    }
+    auto & a = st->m[key];
+    a.us += (double) (now - st->last); a.n++; a.flops += flops;
+    st->last = now;
+    return true;
+}
+
+static bool clip_encode_impl(struct clip_ctx * ctx, struct clip_encode_params * params) {
     const clip_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
@@ -6391,14 +6523,68 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     // ggml_backend_cpu_set_n_threads(ctx->backend_cpu, n_threads);
     ggml_backend_dev_t dev = ggml_backend_get_device(ctx->backend_cpu);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    int polaris_n_thr = params->n_threads;
+    ggml_status status = GGML_STATUS_FAILED;
+    // polaris 1162: with POLARIS_MM_CPUS the pool creation and the compute run in a throwaway thread: ggml pins the thread that creates the pool
+    // and the one that calls compute to the first cpu of the mask, and that must not be the server loop / decode thread
+    auto polaris_run = [&]() {
     if (reg) {
+        // polaris 1162: POLARIS_MM_THREADS=N overrides the encoder thread count (independent of the server -t);
+        // POLARIS_MM_CPUS="0-13" (cpu list) pins them: strict thread pool, thread i on the i-th listed cpu, no idle polling.
+        const int   env_thr  = polaris_mm::env_int("POLARIS_MM_THREADS", 0);
+        const char * env_cpu = std::getenv("POLARIS_MM_CPUS");
+        if (env_thr > 0) { polaris_n_thr = env_thr; }
+        if (env_cpu && *env_cpu && ctx->backend == ctx->backend_cpu) {
+            std::vector<int> cpus;
+            for (const char * q = env_cpu; *q; ) {
+                char * e; long a = strtol(q, &e, 10); long b = a;
+                if (e == q) { break; }
+                if (*e == '-') { q = e + 1; b = strtol(q, &e, 10); }
+                for (long c = a; c <= b && c < GGML_MAX_N_THREADS; c++) { cpus.push_back((int) c); }
+                q = (*e == ',') ? e + 1 : e;
+                if (*e != ',' && *e != 0) { break; }
+            }
+            if (!cpus.empty()) {
+                if (env_thr <= 0 || env_thr > (int) cpus.size()) { polaris_n_thr = (int) cpus.size(); }
+                const std::string key = std::string(env_cpu) + "/" + std::to_string(polaris_n_thr);
+                auto tp_new = (struct ggml_threadpool * (*)(struct ggml_threadpool_params *)) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
+                auto tp_set = (void (*)(ggml_backend_t, struct ggml_threadpool *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+                if (tp_new && tp_set && ctx->polaris_tp_key != key) {
+                    struct ggml_threadpool_params tpp = ggml_threadpool_params_default(polaris_n_thr);
+                    memset(tpp.cpumask, 0, sizeof(tpp.cpumask));
+                    for (int c : cpus) { tpp.cpumask[c] = true; }
+                    tpp.strict_cpu = true;
+                    tpp.poll       = 0;
+                    ctx->polaris_tp = tp_new(&tpp);
+                    ctx->polaris_tp_key = key;
+                    tp_set(ctx->backend_cpu, ctx->polaris_tp);
+                    LOG_INF("%s: polaris 1162: encoder thread pool %d threads on cpus %s\n", __func__, polaris_n_thr, env_cpu);
+                }
+            }
+        }
         auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
         if (ggml_backend_set_n_threads_fn) {
-            ggml_backend_set_n_threads_fn(ctx->backend_cpu, params->n_threads);
+            ggml_backend_set_n_threads_fn(ctx->backend_cpu, polaris_n_thr);
         }
     }
 
-    auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
+    // polaris 1162: POLARIS_MM_OPTIME=1: per-op time table of the encoder graph (stderr). Runs the graph node by node (small overhead).
+    const bool polaris_optime = polaris_mm::env_int("POLARIS_MM_OPTIME", 0) != 0;
+    polaris_optime_state opt;
+    if (polaris_optime) {
+        opt.last = ggml_time_us();
+        ggml_backend_sched_set_eval_callback(ctx->sched.get(), polaris_optime_cb, &opt);
+    }
+    status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
+    if (polaris_optime) {
+        ggml_backend_sched_set_eval_callback(ctx->sched.get(), nullptr, nullptr);
+        opt.dump(polaris_n_thr);
+    }
+    };
+    {
+        const char * pcpu = std::getenv("POLARIS_MM_CPUS");
+        if (pcpu && *pcpu && ctx->backend == ctx->backend_cpu) { std::thread(polaris_run).join(); } else { polaris_run(); }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
@@ -6752,4 +6938,158 @@ std::map<ggml_backend_dev_t, size_t> clip_get_mem_usage(const struct clip_ctx * 
 
 void clip_set_debug_output_embeddings(clip_ctx * ctx, bool enable) {
     ctx->debug_output_embeddings = enable;
+}
+
+//
+// polaris 1160/1161: embedding cache + async prefetch around clip_encode (opt-in via env, see polaris-mm.h)
+//
+static bool polaris_mm_hash_batch(const clip_ctx * ctx, const clip_image_f32_batch * imgs, uint64_t & key) {
+    if (imgs == nullptr || imgs->entries.empty() || imgs->is_audio) {
+        return false;
+    }
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = polaris_mm::hash_words(&ctx, sizeof(ctx), h);
+    const uint64_t ne = imgs->entries.size();
+    h = polaris_mm::hash_words(&ne, sizeof(ne), h);
+    for (const auto & e : imgs->entries) {
+        if (e.is_placeholder()) {
+            return false;
+        }
+        const int32_t sz[2] = { e.nx(), e.ny() };
+        h = polaris_mm::hash_words(sz, sizeof(sz), h);
+        const auto & b = e.get_ro_buf();
+        h = polaris_mm::hash_words(b.data(), b.size() * sizeof(float), h);
+    }
+    key = h;
+    return true;
+}
+
+// polaris 1168: SHA-256 key of the disk cache entry (hex). Everything that changes the output floats is in it: the mmproj file, the
+// encoder backend (CPU and GPU differ numerically), flash attention, the weight placement, the pixels and the output size.
+static std::string polaris_mm_disk_key(const clip_ctx * ctx, const clip_image_f32_batch * imgs, size_t n_out_floats) {
+    const std::string msha = polaris_mm::disk::model_sha(ctx->polaris_model_path);
+    if (msha.size() != 64) {
+        return "";
+    }
+    polaris_mm::disk::sha256_t h;
+    char meta[512];
+    const int n = snprintf(meta, sizeof(meta), "polaris-mm-embd-v1|%s|%s|fa=%d|whost=%d|n_out=%zu|n_ent=%zu|", msha.c_str(), ggml_backend_name(ctx->backend),
+                           (int) ctx->flash_attn_type, (int) ctx->polaris_weights_host, n_out_floats, imgs->entries.size());
+    h.update(meta, (size_t) n);
+    for (const auto & e : imgs->entries) {
+        const int32_t sz[2] = { e.nx(), e.ny() };
+        h.update(sz, sizeof(sz));
+        const auto & b = e.get_ro_buf();
+        h.update(b.data(), b.size() * sizeof(float));
+    }
+    return h.hex();
+}
+
+bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+    const int  cap    = polaris_mm::env_int("POLARIS_MM_EMBD_CACHE", 0);
+    const bool timing = polaris_mm::env_int("POLARIS_MM_TIMING", 0) != 0;
+
+    uint64_t key = 0;
+    polaris_mm::acq a = polaris_mm::acq::SKIP;
+    const bool plain = params->out_embd && !params->out_embd->empty() &&
+        params->gen_process == CLIP_GEN_PROCESS_GEN_UNKNOWN && params->enc_state == nullptr &&
+        params->out_codes == nullptr && params->out_feats == nullptr && params->out_audio == nullptr;
+    const bool disk_on = plain && polaris_mm::disk::enabled();
+    bool have_key = false;
+    if ((cap > 0 || disk_on) && plain) {
+        have_key = polaris_mm_hash_batch(ctx, params->imgs, key);
+    }
+    if (cap > 0 && have_key) {
+        a = polaris_mm::acquire(key, *params->out_embd);
+    }
+    const int64_t t0 = ggml_time_us();
+    if (a == polaris_mm::acq::HIT) {
+        if (timing) {
+            fprintf(stderr, "polaris-mm: embedding cache HIT key=%016llx n_floats=%zu (%.2f ms) out_hash=%016llx\n", (unsigned long long) key, params->out_embd->size(), (ggml_time_us() - t0) / 1000.0,
+                    (unsigned long long) polaris_mm::hash_words(params->out_embd->data(), params->out_embd->size() * sizeof(float), 0xcbf29ce484222325ULL));
+        }
+        return true;
+    }
+    // polaris 1168: the disk cache, after the RAM cache missed (a == OWNER: this thread must publish or abort the RAM entry)
+    std::string dkey;
+    if (disk_on && have_key) {
+        dkey = polaris_mm_disk_key(ctx, params->imgs, params->out_embd->size());
+        if (!dkey.empty() && polaris_mm::disk::load(dkey, *params->out_embd)) {
+            if (timing) {
+                fprintf(stderr, "polaris-mm: embedding DISK HIT key=%s n_floats=%zu (%.2f ms) out_hash=%016llx\n", dkey.c_str(), params->out_embd->size(), (ggml_time_us() - t0) / 1000.0,
+                        (unsigned long long) polaris_mm::hash_words(params->out_embd->data(), params->out_embd->size() * sizeof(float), 0xcbf29ce484222325ULL));
+            }
+            if (a == polaris_mm::acq::OWNER) { polaris_mm::publish(key, *params->out_embd, cap); }
+            return true;
+        }
+    }
+    bool ok;
+    try {
+        polaris_mm::work_scope power; // polaris 1168: the encode counts as prefill for the power governor (no-op without the server hook)
+        std::lock_guard<std::mutex> lk(polaris_mm::enc_mutex());
+        ok = clip_encode_impl(ctx, params);
+    } catch (...) {
+        if (a == polaris_mm::acq::OWNER) { polaris_mm::abort_(key); }
+        throw;
+    }
+    if (timing) {
+        const auto & e0 = params->imgs->entries[0];
+        fprintf(stderr, "polaris-mm: encode %s in %.1f ms (%dx%d px, n_entries=%zu, n_floats=%zu, cache=%s%s) out_hash=%016llx\n", ok ? "ok" : "FAILED",
+                (ggml_time_us() - t0) / 1000.0, e0.nx(), e0.ny(), params->imgs->entries.size(),
+                params->out_embd ? params->out_embd->size() : 0, a == polaris_mm::acq::OWNER ? "miss" : "off", dkey.empty() ? "" : "+disk-miss",
+                (unsigned long long) (params->out_embd ? polaris_mm::hash_words(params->out_embd->data(), params->out_embd->size() * sizeof(float), 0xcbf29ce484222325ULL) : 0));
+    }
+    if (ok && plain) {
+        // polaris 1168 (job aid): POLARIS_MM_DUMP_DIR=<dir> writes the output of every encode as <nx>x<ny>.bin = [int32 nx][int32 ny][int64 n_floats][f32...]
+        // (named by the preprocessed size, i.e. by (image, token cap), so a later encode of the same size overwrites an identical file)
+        const char * dd = std::getenv("POLARIS_MM_DUMP_DIR");
+        if (dd && *dd) {
+            const auto & e0 = params->imgs->entries[0];
+            char fn[1024];
+            snprintf(fn, sizeof(fn), "%s/%dx%d.bin", dd, e0.nx(), e0.ny());
+            if (FILE * f = fopen(fn, "wb")) {
+                const int32_t hd[2] = { e0.nx(), e0.ny() };
+                const int64_t nf = (int64_t) params->out_embd->size();
+                fwrite(hd, sizeof(hd), 1, f); fwrite(&nf, sizeof(nf), 1, f);
+                fwrite(params->out_embd->data(), sizeof(float), params->out_embd->size(), f);
+                fclose(f);
+            }
+        }
+    }
+    if (ok && !dkey.empty()) {
+        const uint64_t mb = (uint64_t) std::max(1, polaris_mm::env_int("POLARIS_MM_DISK_CACHE_MB", 2048));
+        try { polaris_mm::disk::store(dkey, *params->out_embd, mb * 1048576ull); } catch (...) {}
+    }
+    if (a == polaris_mm::acq::OWNER) {
+        if (ok) { polaris_mm::publish(key, *params->out_embd, cap); } else { polaris_mm::abort_(key); }
+    }
+    return ok;
+}
+
+// encode the batch in a background thread (so that the text prefill of the caller overlaps with it); the result lands in
+// the embedding cache. No-op unless POLARIS_MM_EMBD_CACHE>0 and POLARIS_MM_PREFETCH=1, and only when the encoder runs on the CPU. n_out = n_tokens_out * n_embd_out.
+void clip_prefetch(struct clip_ctx * ctx, int n_threads, const clip_image_f32_batch * imgs, size_t n_out) {
+    if (polaris_mm::env_int("POLARIS_MM_EMBD_CACHE", 0) <= 0 || polaris_mm::env_int("POLARIS_MM_PREFETCH", 0) == 0) {
+        return;
+    }
+    // CPU encoder only: a prefetch thread submitting to the GPU while the main thread prefills the text on the same device
+    // would share the Vulkan queue and the global Polaris submit/shape-cache state (never validated), and gains nothing
+    if (ctx->backend != ctx->backend_cpu) {
+        return;
+    }
+    uint64_t key;
+    if (n_out == 0 || !polaris_mm_hash_batch(ctx, imgs, key)) {
+        return;
+    }
+    auto batch = std::make_shared<clip_image_f32_batch>(imgs->clone());
+    polaris_mm::C().inflight++;
+    std::thread([ctx, n_threads, batch, n_out]() {
+        std::vector<float> out(n_out);
+        clip_encode_params p;
+        p.imgs      = batch.get();
+        p.n_threads = n_threads;
+        p.out_embd  = &out;
+        try { clip_encode(ctx, &p); } catch (...) {}
+        polaris_mm::C().inflight--;
+    }).detach();
 }

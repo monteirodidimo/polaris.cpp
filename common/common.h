@@ -1318,6 +1318,9 @@ struct common_prompt_checkpoint {
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
+    // polaris 1166: taken right after an image chunk (exempt from the min-spacing eviction)
+    bool is_image = false;
+
     llama_pos pos_min;
     llama_pos pos_max;
 

@@ -1,4 +1,5 @@
 #include "mtmd-image.h"
+#include "polaris-mm.h"
 
 #include <algorithm>
 #include <cmath>
@@ -390,8 +391,9 @@ private:
                                        int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weights) {
             std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
 
-            // Process each row independently
-            for (int yy = 0; yy < in_ny; yy++) {
+            // Process each row independently (polaris 1168: rows are split across POLARIS_MM_PREPROC_THREADS threads, bit-exact)
+            polaris_mm::parallel_rows(in_ny, (int64_t) out_nx * ksize * 3, [&](int row0, int row1) {
+            for (int yy = row0; yy < row1; yy++) {
                 const uint8_t * src_row = src + (size_t) yy * in_nx * 3;
                 uint8_t * dst_row = out.data() + (size_t) yy * out_nx * 3;
 
@@ -421,6 +423,7 @@ private:
                     dst_row[xx * 3 + 2] = clip8(ss2 >> PRECISION_BITS);
                 }
             }
+            });
 
             return out;
         };
@@ -433,10 +436,11 @@ private:
                                      int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weight) {
             const size_t row_elems = (size_t) in_nx * 3;
             std::vector<uint8_t> out(row_elems * out_ny);
-            std::vector<int32_t> acc(row_elems);
 
-            // For each output row
-            for (int yy = 0; yy < out_ny; yy++) {
+            // For each output row (polaris 1168: split across POLARIS_MM_PREPROC_THREADS threads, bit-exact)
+            polaris_mm::parallel_rows(out_ny, (int64_t) row_elems * ksize, [&](int row0, int row1) {
+            std::vector<int32_t> acc(row_elems);
+            for (int yy = row0; yy < row1; yy++) {
                 const int ymin = bounds[yy * 2 + 0];  // First input row index
                 const int ycnt = bounds[yy * 2 + 1];  // Number of input rows
                 const int32_t * k = &weight[yy * ksize];
@@ -459,6 +463,7 @@ private:
                     dst_row[i] = clip8(acc[i] >> PRECISION_BITS);
                 }
             }
+            });
 
             return out;
         };
@@ -796,12 +801,24 @@ clip_image_size mtmd_image_preprocessor_dyn_size::get_target_size(const clip_hpa
     GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
     // the original pixtral model doesn't have n_merge
     const int cur_merge = hparams.n_merge;
+    int min_px = hparams.image_min_pixels;
+    int max_px = hparams.image_max_pixels;
+    {   // polaris 1167: per-request token cap (never above the --image-max-tokens budget)
+        const int cap = polaris_mm::tl_max_tokens();
+        if (cap > 0) {
+            const int64_t cap_px = (int64_t) cap * hparams.patch_size * cur_merge * hparams.patch_size * cur_merge;
+            if (cap_px < max_px) {
+                max_px = (int) cap_px;
+                if (min_px > max_px) { min_px = max_px; }
+            }
+        }
+    }
     return img_tool::calc_size_preserved_ratio(
         original_size,
         {
             /* align_size      */ hparams.patch_size * cur_merge,
-            /* min_pixels      */ hparams.image_min_pixels,
-            /* max_pixels      */ hparams.image_max_pixels,
+            /* min_pixels      */ min_px,
+            /* max_pixels      */ max_px,
             /* longest_edge    */ 0,
             /* round_half_even */ hparams.image_round_half_even,
         });

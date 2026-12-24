@@ -5,6 +5,7 @@
 #include "mtmd-audio.h"
 #include "mtmd-image.h"
 #include "debug/mtmd-debug.h"
+#include "polaris-mm.h"
 
 #include "llama.h"
 #include "../src/llama-ext.h"
@@ -174,6 +175,7 @@ struct mtmd_bitmap {
     std::string id; // optional user-defined id, for ex: can be set to image hash, useful for KV cache tracking
     bool is_audio = false; // true if the bitmap is audio
     bool mergeable = false; // [QWEN_VIDEO] set only on frames of the same video
+    int  polaris_max_tokens = 0; // polaris 1167: per-request cap of image tokens for this bitmap (0 = none)
 
     // lazy-loaded bitmap
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
@@ -1484,8 +1486,15 @@ struct mtmd_tokenizer {
                     bmp->is_placeholder());
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
-                // preprocess image
+                // preprocess image (polaris 1167: with the per-bitmap token cap, if any)
+                polaris_mm::max_tokens_scope polaris_cap(bmp->polaris_max_tokens);
+                const int64_t polaris_t0 = ggml_time_us();
                 mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
+                if (polaris_mm::env_int("POLARIS_MM_TIMING", 0) != 0) {
+                    fprintf(stderr, "polaris-mm: preprocess %ux%u -> %dx%d px in %.1f ms (cap=%d, threads=%d)\n", bmp->nx, bmp->ny,
+                            tmp_preproc_out.entries.empty() ? 0 : tmp_preproc_out.entries[0].nx(), tmp_preproc_out.entries.empty() ? 0 : tmp_preproc_out.entries[0].ny(),
+                            (ggml_time_us() - polaris_t0) / 1000.0, bmp->polaris_max_tokens, polaris_mm::preproc_threads());
+                }
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -2056,6 +2065,19 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     }
 }
 
+// polaris 1161: start encoding an image chunk in the background (result lands in the clip embedding cache; see polaris-mm.h)
+// no-op unless POLARIS_MM_EMBD_CACHE>0 and POLARIS_MM_PREFETCH=1; only plain (non-canvas) vision chunks
+void mtmd_prefetch_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
+    if (!ctx || !ctx->ctx_v || !chunk || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE || chunk->tokens_image == nullptr) {
+        return;
+    }
+    const auto * it = chunk->tokens_image.get();
+    if (it->is_placeholder() || it->pos == MTMD_POS_TYPE_CANVAS) {
+        return;
+    }
+    clip_prefetch(ctx->ctx_v, ctx->n_threads, &it->batch_f32, (size_t) ctx->n_embd_out() * it->n_tokens());
+}
+
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     try {
         return mtmd_encode_impl(ctx, image_tokens, ctx->out_embd);
@@ -2528,6 +2550,22 @@ void mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id) {
     } else {
         bitmap->id.clear();
     }
+}
+
+// polaris 1167: per-bitmap cap of the image tokens (<= the --image-max-tokens budget); 0 clears it. Only honoured by the dyn_size preprocessor (Qwen-VL family)
+void mtmd_bitmap_set_max_tokens(mtmd_bitmap * bitmap, int n_tokens) {
+    bitmap->polaris_max_tokens = n_tokens > 0 ? n_tokens : 0;
+}
+
+int mtmd_bitmap_get_max_tokens(const mtmd_bitmap * bitmap) {
+    return bitmap->polaris_max_tokens;
+}
+
+// polaris 1168: the server registers a function that tells its power governor "prefill-class work is running"; the encoder calls it
+// when an encode starts and every ~5 s while it runs
+void mtmd_set_work_hook(void (*fn)(void *), void * user_data) {
+    polaris_mm::hook().ud.store(user_data);
+    polaris_mm::hook().fn.store(fn);
 }
 
 void mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable) {

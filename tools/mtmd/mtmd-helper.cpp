@@ -281,6 +281,14 @@ int32_t mtmd_helper_eval_chunks(mtmd_context * ctx,
         return 0;
     }
 
+    // polaris 1161: images encode in the background while the text chunks before them are decoded
+    for (size_t i = 0; i < n_chunks; i++) {
+        auto c = mtmd_input_chunks_get(chunks, i);
+        if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            mtmd_prefetch_chunk(ctx, c);
+        }
+    }
+
     for (size_t i = 0; i < n_chunks; i++) {
         bool chunk_logits_last = (i == n_chunks - 1) && logits_last;
         auto chunk = mtmd_input_chunks_get(chunks, i);

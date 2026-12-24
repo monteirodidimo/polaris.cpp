@@ -190,6 +190,13 @@ MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
 // if true, this bitmap can be merged (temporal merge) with an adjacent mergeable bitmap by certain video input models
 MTMD_API void         mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable);
 
+// polaris 1167: cap the number of image tokens of this bitmap (0 = no cap; never above the --image-max-tokens budget).
+// Honoured by the dyn_size preprocessor (Qwen-VL family); other preprocessors ignore it. Thread safe (no global state is modified).
+MTMD_API void         mtmd_bitmap_set_max_tokens(mtmd_bitmap * bitmap, int n_tokens);
+MTMD_API int          mtmd_bitmap_get_max_tokens(const mtmd_bitmap * bitmap);
+// polaris 1168: encoder -> server power-governor hook (called when an encode starts and every ~5 s while it runs). NULL clears it.
+MTMD_API void         mtmd_set_work_hook(void (*fn)(void * user_data), void * user_data);
+
 // mtmd_bitmap lazy
 //
 // this is a special bitmap that:
@@ -351,6 +358,10 @@ MTMD_API int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk
 // returns 0 on success
 // returns 1 on generic error
 MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
+
+// polaris 1161: start encoding an image chunk in a background thread; the result is kept in the clip embedding cache so a
+// later mtmd_encode*/mtmd_batch_encode of the same single image returns it. No-op unless POLARIS_MM_EMBD_CACHE>0 and POLARIS_MM_PREFETCH=1
+MTMD_API void mtmd_prefetch_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk);
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
 
 

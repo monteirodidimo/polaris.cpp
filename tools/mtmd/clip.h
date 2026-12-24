@@ -127,6 +127,9 @@ struct clip_encode_params {
 };
 bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params);
 
+// polaris 1161: background encode into the embedding cache (no-op unless POLARIS_MM_EMBD_CACHE>0 and POLARIS_MM_PREFETCH=1)
+void clip_prefetch(struct clip_ctx * ctx, int n_threads, const struct clip_image_f32_batch * imgs, size_t n_out);
+
 // persistent state of a causal audio encoder, for streaming input (one per stream)
 // it holds the sliding window of past keys/values, so each clip_encode() call only takes the new frames
 // n_frames_max is the maximum number of encoder frames per call
