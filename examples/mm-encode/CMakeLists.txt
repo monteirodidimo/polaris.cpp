@@ -1,0 +1,5 @@
+set(TARGET llama-mm-encode)
+add_executable(${TARGET} mm-encode.cpp)
+target_link_libraries(${TARGET} PRIVATE llama mtmd ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+target_include_directories(${TARGET} PRIVATE ../../tools/mtmd)
