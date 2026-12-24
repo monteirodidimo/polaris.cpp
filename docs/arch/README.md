@@ -14,10 +14,9 @@ GCN4 / gfx803 e mudanças no servidor.
 |---|---|
 | GEMV ternário PTQ1_0 (decode e verificação MTP) | `ggml/src/ggml-vulkan/vulkan-shaders/ptq1_0_x4_*.comp`, `ptq1_0_gemv_v16.glsl` |
 | GEMM de prefill | `ptq1_0_pf*.comp`, `ptq1_0_l16.glsl` |
-| Atenção (decode) | `fa_dec_q8_w64.comp`, `fa2_split_reduce.comp` |
+| Atenção (decode) | `fa_dec_q8_w64.comp` |
 | Gated DeltaNet | `gated_delta_net*.comp`, `gdn_conv.comp`, `gdnout_w256.comp` |
 | Roteamento e variáveis de ambiente | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` |
-| Cache de prompt | `tools/server/polaris-cache.h` |
 | Governador de energia | `tools/server/polaris-power.cpp` |
 | Imagens (mmproj) | `tools/mtmd/polaris-mm*.h` |
 

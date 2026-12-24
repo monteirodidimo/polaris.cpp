@@ -2,6 +2,8 @@
 
 # polaris.cpp
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/monteirodidimo/polaris.cpp/badge)](https://scorecard.dev/viewer/?uri=github.com/monteirodidimo/polaris.cpp)
+
 [Português](#português) · [English](#english)
 
 ## Português
@@ -20,19 +22,14 @@ CPU x86-64 com AVX2 + FMA (medido num Xeon E5-2680 v4).
 
 ### Números
 
-Ternary-Bonsai 2.5 27B PTQ1_0, 100% na GPU, RX 580 8GB, limite de potência de 115 W salvo indicação.
-Medidos em 24/12/2026 no código do commit `986c3fae8` ou em builds anteriores; **o código desta branch inclui mudanças
-posteriores que não entram nestes números**.
+Ternary-Bonsai 2.5 27B PTQ1_0, 100% na GPU, RX 580 8GB. Medidos em 24/12/2026.
 
 | Medida | tokens/s | Condição |
 |---|---|---|
-| Chat com MTP (n=1) | ~32 | alta aceitação do rascunho (39/40); varia com o texto e a amostragem |
-| Geração com MTP (n=1), bench | ~30 | |
-| Geração (tg128) | ~20 | sem MTP, 115 W |
-| Geração (tg128) | ~21,5 / ~22 | sem MTP, 130 W / 145 W (build anterior) |
-| Prefill (pp512) | ~133 | 115 W |
-| Prefill (pp512) | ~149 / ~162 | 130 W / 145 W (build anterior) |
-| Prefill (pp512) | ~175–181 | sem limite de potência; o 181 usa variáveis fora da configuração abaixo |
+| Chat com MTP (n=1) | ~32 | alta aceitação do rascunho; varia com o texto e a amostragem |
+| Geração (tg128) | ~20 | sem MTP, limite de 115 W |
+| Geração (tg128) | ~22 | sem MTP, limite de 145 W |
+| Prefill (pp512) | ~133 | limite de 115 W |
 | Contexto | 32k | KV q8_0 |
 
 A saída com MTP foi idêntica à sem MTP (30/30 prompts, greedy) dentro da mesma configuração. Entre
@@ -40,7 +37,7 @@ configurações diferentes (por exemplo KV q8_0 contra f16) há divergências pe
 
 ### PrismML x polaris.cpp
 
-_TBD: comparativo na mesma máquina e no mesmo limite de potência._
+_TBD: medição em andamento (mesma máquina e mesmo limite de potência)._
 
 | Medida | PrismML | polaris.cpp |
 |---|---|---|
@@ -75,10 +72,34 @@ GGML_VK_POLARIS_PF_INT8=l16 GGML_VK_POLARIS_V16X=1 \
 | `GGML_VK_POLARIS_V16X=1` | GEMV V16 para N=1..4 (decode e verificação do MTP) |
 | `GGML_VK_POLARIS_GDNCONV=0` | desliga a fusão da convolução do GDN (ligada por padrão em GCN) |
 | `GGML_VK_POLARIS_ATTORDER=1`, `GGML_VK_POLARIS_GDNRAW=1` | reordenação na atenção e gates crus no GDN (experimentais) |
-| `GGML_VK_POLARIS_FA2=1` (+ `_SPLIT2`, `_RBATCH`, `_BATCH=4`) | atenção v2 no decode (experimental) |
+| `GGML_VK_POLARIS_FA2=1` | atenção v2 no decode (experimental) |
 | `POLARIS_MM_WEIGHTS=host` | visão: pesos do mmproj na RAM e conta na GPU |
-| `POLARIS_CKPT_*`, `POLARIS_CACHE_*` | cache de prompt 2.0, com camada em disco (opt-in) |
-| `POLARIS_POWER_*` | governador de energia e limite de potência por fase (opt-in; precisa de permissão de escrita no sysfs da GPU) |
+| `POLARIS_POWER_*` | governador de energia: perfil e clock por fase (opt-in; precisa de permissão de escrita no sysfs da GPU) |
+
+### Em desenvolvimento
+
+Ainda **não** fazem parte desta branch: cache de prompt 2.0 (política de checkpoints e camada em disco),
+limite de potência por fase e a atenção v2 com split por waves.
+
+## Verificação
+
+- **Proveniência dos binários.** Os releases futuros (tags `v*`) são compilados pelo GitHub Actions
+  (`.github/workflows/release.yml`), com `SHA256SUMS` e atestado de proveniência. Para conferir:
+
+  ```bash
+  sha256sum -c SHA256SUMS
+  gh attestation verify polaris-<versão>-linux-x86_64-vulkan.tar.gz --repo monteirodidimo/polaris.cpp
+  ```
+
+- **Reproduzir o build.** Use os comandos de [Compilar](#compilar) sobre a tag ou o commit desejado. O CI e os
+  releases compilam para x86-64 com AVX2/FMA, sem `-march`; o build usado nas medições usa `-march=broadwell`.
+  Compiladores e bibliotecas diferentes podem gerar binários diferentes, portanto não se promete igualdade byte a byte.
+- **O que o CI cobre.** Compilação Linux CPU+Vulkan, um subconjunto de testes de CPU, CodeQL e OpenSSF Scorecard.
+  O CI **não** executa nada em GPU.
+- **Testes de GPU** são feitos em hardware próprio. Os scripts de benchmark serão publicados em
+  `scripts/benchmarks/` (_em preparação_); até lá, os números acima não são verificáveis por terceiros só com
+  este repositório.
+- **Vulnerabilidades:** ver [SECURITY.md](SECURITY.md).
 
 ### Mais
 
@@ -100,10 +121,13 @@ Componentes de terceiros mantêm os próprios avisos.
 LLM inference for AMD Polaris GPUs (RX 470/480/570/580, gfx803): a fork of PrismML's llama.cpp with Vulkan
 kernels written for GCN4. Work in progress; optimizations are mostly opt-in through environment variables.
 
-Ternary-Bonsai 2.5 27B (PTQ1_0) on an RX 580 8GB at 115 W: ~32 t/s chat with MTP (high draft acceptance),
-~20 t/s tg128 (~22 at 145 W, earlier build), ~133 t/s pp512 (~175–181 uncapped, the top figure with extra
-settings), 32k context with q8_0 KV cache. These were measured at commit `986c3fae8` or earlier builds, not
-on later changes in this branch. PrismML comparison: TBD.
+Ternary-Bonsai 2.5 27B (PTQ1_0) on an RX 580 8GB: ~32 t/s chat with MTP (high draft acceptance), ~20 t/s tg128
+at 115 W (~22 at 145 W), ~133 t/s pp512 at 115 W, 32k context with q8_0 KV cache. PrismML comparison: TBD
+(measurement in progress). Still in development: prompt cache 2.0, per-phase power cap, wave-split attention v2.
+
+Verification: future `v*` releases carry build provenance (`gh attestation verify <file> --repo
+monteirodidimo/polaris.cpp`). CI builds and runs CPU tests only; GPU tests run on the author's own hardware.
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 Build and run: see the commands above. License: [MIT](LICENSE). Credits: llama.cpp / ggml, PrismML,
 Mesa RADV/ACO.
