@@ -25,6 +25,8 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    polaris-power.cpp
+    polaris-power.h
 )
 
 if (BUILD_SHARED_LIBS)

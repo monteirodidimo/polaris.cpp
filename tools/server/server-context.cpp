@@ -9,6 +9,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-schema.h"
+#include "polaris-power.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -20,6 +21,12 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#if defined(__has_include)
+#  if __has_include("polaris-power.h")
+#    include "polaris-power.h"   // D-76/1170 power governor (patch 1170); the 1168 hook below compiles out without it
+#    define POLARIS_HAVE_POWER 1
+#  endif
+#endif
 #include "base64.hpp"
 
 #include <algorithm>
@@ -45,6 +52,37 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+// LLAMA_MTP_STEP_TIMING=1: phase timing of one server step (update_slots iteration), averaged and printed every 64 steps.
+namespace mtp_prof {
+enum { WALL, PRE_DECODE, DRAFT, DFT_RESET, CKPT_TGT, TGT_SUBMIT, TGT_SYNC, DFT_PROCESS, ACCEPT, RESTORE, SEQ_RM, N_PH };
+static const char * names[N_PH] = { "wall", "pre_decode(total)", "  draft()", "  dft_reset(ckpt load+seq_rm)", "  ckpt_tgt_save",
+                                    "tgt_submit(llama_process)", "tgt_sync(wait GPU)", "dft_process(catch-up dec)", "accept(sample+verify)",
+                                    "restore_ckpt(rollback)", "seq_rm_tgt" };
+static const bool on = [] { const char * e = getenv("LLAMA_MTP_STEP_TIMING"); return e && atoi(e) != 0; }();
+static double acc_ms[N_PH]; static int acc_n[N_PH]; static int steps = 0;
+struct T {
+    int id; int64_t t0; bool live;
+    T(int id_) : id(id_), t0(on ? ggml_time_us() : 0), live(on) {}
+    void stop() {
+        if (!live) { return; }
+        live = false;
+        acc_ms[id] += (ggml_time_us() - t0) / 1000.0; acc_n[id]++;
+        if (id == WALL && ++steps == 64) {
+            double sum = 0;
+            fprintf(stderr, "mtp-step-timing: %d steps, per step (ms; calls/step):", steps);
+            for (int i = 0; i < N_PH; ++i) {
+                fprintf(stderr, " | %s %.3f (%.2f)", names[i], acc_ms[i] / steps, (double) acc_n[i] / steps);
+                if (i == TGT_SUBMIT || i == TGT_SYNC || i == DFT_PROCESS || i == ACCEPT || i == RESTORE || i == SEQ_RM || i == PRE_DECODE) { sum += acc_ms[i]; }
+            }
+            fprintf(stderr, " | other(wall-sum) %.3f\n", (acc_ms[WALL] - sum) / steps);
+            for (int i = 0; i < N_PH; ++i) { acc_ms[i] = 0; acc_n[i] = 0; }
+            steps = 0;
+        }
+    }
+    ~T() { stop(); }
+};
+} // namespace mtp_prof
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -569,6 +607,25 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
+    // patch 1074d: the KV cells seen by the graph are padded to 256 (llama_kv_cache::get_n_kv). A verify batch that crosses a
+    // multiple of 256 makes its first tokens see a longer n_kv than one-token decode does, which changes the FA split-K slices
+    // (and so the last bits of the logits). With GGML_VK_POLARIS_V16X=1 (or POLARIS_SPEC_KVPAD_CLAMP=1; =0 disables) the draft is
+    // shortened so that the batch {sampled, drafts} stays in one block, and never exceeds 3 (ubatch <= 4 = the V16 kernels).
+    // Assumes one sequence (-np 1): the cells in use are prompt.n_tokens().
+    static int polaris_kvpad_clamp(int n_draft_max, int n_cells) {
+        static const bool on = [] {
+            const char * e = getenv("POLARIS_SPEC_KVPAD_CLAMP");
+            if (e == nullptr || e[0] == 0) { e = getenv("GGML_VK_POLARIS_V16X"); }
+            const bool v = e != nullptr && e[0] != 0 && e[0] != '0';
+            if (v) { SRV_INF("%s", "POLARIS 1074d: draft clamped to the 256-cell KV block and to 3 tokens\n"); }
+            return v;
+        }();
+        if (!on || n_draft_max <= 0) {
+            return n_draft_max;
+        }
+        return std::min({ n_draft_max, 3, 255 - n_cells % 256 });
+    }
+
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
@@ -590,6 +647,8 @@ struct server_slot {
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
+
+        n_draft_max = polaris_kvpad_clamp(n_draft_max, prompt.n_tokens());
 
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
@@ -1391,6 +1450,10 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+#ifdef POLARIS_HAVE_POWER
+            // polaris 1168: image encoding (prefetch thread or inline) counts as the prefill phase for the power governor
+            mtmd_set_work_hook([](void *) { polaris_power_work(POLARIS_POWER_PREFILL); }, nullptr);
+#endif
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -2755,7 +2818,7 @@ private:
         for (auto it = slot.prompt.checkpoints.begin();
                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
-            if (it->id_task != id_task && last >= 0 && it->n_tokens <= last + checkpoint_min_spacing()) {
+            if (it->id_task != id_task && !it->is_image && last >= 0 && it->n_tokens <= last + checkpoint_min_spacing()) {
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
 
@@ -2770,13 +2833,18 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            auto & cur = slot.prompt.checkpoints.front();
+            // polaris 1166: the oldest checkpoint that is not an after-image one goes first (the oldest image one only if all are)
+            auto victim = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), [](const common_prompt_checkpoint & c) { return !c.is_image; });
+            if (victim == slot.prompt.checkpoints.end()) {
+                victim = slot.prompt.checkpoints.begin();
+            }
+            auto & cur = *victim;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
             keep_spare(cur);
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3543,6 +3611,15 @@ private:
                 }
             }
 
+            if (!all_idle) {
+                // D-76: power governor, no-op unless POLARIS_POWER_GOV=1; switches only on phase change
+                bool any_prompt = false;
+                for (auto & slot : slots) {
+                    if (slot.state == SLOT_STATE_PROCESSING_PROMPT) { any_prompt = true; break; }
+                }
+                polaris_power_work(any_prompt ? POLARIS_POWER_PREFILL : POLARIS_POWER_DECODE);
+            }
+
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
@@ -3559,8 +3636,10 @@ private:
             }
         }
 
+        mtp_prof::T _tw(mtp_prof::WALL);
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
+            mtp_prof::T _tp(mtp_prof::PRE_DECODE);
             pre_decode();
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
@@ -3820,6 +3899,14 @@ private:
 
                 const int n_draft_max = slot.get_n_draft_max();
 
+                // patch 1074d: drop the tail of a kept draft that no longer fits (no-op unless the clamp is on)
+                if ((int) slot.spec_draft.size() > std::max(n_draft_max, 0)) {
+                    slot.spec_draft.resize(std::max(n_draft_max, 0));
+                    if (slot.spec_draft_q.size() > slot.spec_draft.size()) {
+                        slot.spec_draft_q.resize(slot.spec_draft.size());
+                    }
+                }
+
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
 
@@ -3868,6 +3955,7 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                mtp_prof::T _td(mtp_prof::DRAFT);
                 common_speculative_draft(spec.get());
             });
         }
@@ -3882,6 +3970,7 @@ private:
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
+            mtp_prof::T _tr0(mtp_prof::DFT_RESET);
             if (ctx_dft) {
                 if (use_ckpt_dft) {
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
@@ -3891,6 +3980,7 @@ private:
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }
+            _tr0.stop();
 
             if (!draft.empty()) {
                 const bool use_ckpt_tgt =
@@ -3901,8 +3991,7 @@ private:
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 
                 if (use_ckpt_tgt) {
-                    //const int64_t t_start = ggml_time_us();
-
+                    mtp_prof::T _tc(mtp_prof::CKPT_TGT);
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
@@ -4367,6 +4456,7 @@ private:
                     }
 
                     bool has_mtmd = false;
+                    bool polaris_img_chunk = false; // polaris 1166: an image chunk was processed in this iteration
 
                     // check if we should process the mtmd chunk
                     while (true) {
@@ -4406,9 +4496,25 @@ private:
                             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
                             // the chunk is already in the KV cache at this point, so we don't need to keep its data around
                             slot.prompt.tokens.push_back_placeholder(chunk.get());
+                            if (mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE) { polaris_img_chunk = true; }
                         }
 
                         has_mtmd = true;
+                    }
+
+                    // polaris 1166 (MM-CKPT, POLARIS_MM_CKPT=1): checkpoint right after the image chunk(s), so that a new conversation (or an edited
+                    // question) with the same image restores here and prefills only the text. Marked is_image: exempt from the spacing eviction.
+                    if (polaris_img_chunk && do_checkpoint && !use_mixed_batch() && slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                            (std::getenv("POLARIS_MM_CKPT") && std::atoi(std::getenv("POLARIS_MM_CKPT")) != 0)) {
+                        llama_synchronize(ctx_tgt);
+                        const auto img_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                        const auto img_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                        if (img_pos_min >= 0) {
+                            create_checkpoint(slot, 0, img_pos_min, img_pos_max);
+                            slot.prompt.checkpoints.back().is_image = true;
+                            SLT_INF(slot, "polaris 1166: checkpoint after the image (n_tokens = %d, pos_min = %d, pos_max = %d, size = %.1f MiB)\n",
+                                    slot.prompt.n_tokens(), (int) img_pos_min, (int) img_pos_max, (float) slot.prompt.checkpoints.back().size() / 1048576.0f);
+                        }
                     }
 
                     const auto & spans = slot.task->params.message_spans;
@@ -4650,12 +4756,14 @@ private:
         int ret = 0;
         static const bool prefill_lean = [] { const char * e = getenv("LLAMA_MTP_PREFILL_LEAN"); return e && atoi(e) != 0; }();
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            { mtp_prof::T _ts(mtp_prof::TGT_SUBMIT);
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get()); }
             // the MTP head's held prompt batch runs while this target batch computes (before the wait for outputs)
             if (ret == 0 && spec && prefill_lean && !common_speculative_flush_lean(spec.get(), batch.view)) {
                 SRV_ERR("%s", "failed to process speculative batch (lean flush)\n");
             }
             if (ret == 0 && has_output) {
+                mtp_prof::T _ty(mtp_prof::TGT_SYNC);
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -4766,6 +4874,7 @@ private:
         if (spec_process) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                mtp_prof::T _tq(mtp_prof::DFT_PROCESS);
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -4951,6 +5060,7 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
+                mtp_prof::T _ta(mtp_prof::ACCEPT);
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
@@ -4965,6 +5075,7 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 
+                _ta.stop();
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
@@ -4976,6 +5087,7 @@ private:
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
                     if (use_ckpt_tgt) {
+                        mtp_prof::T _tre(mtp_prof::RESTORE);
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
@@ -5041,7 +5153,7 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            { mtp_prof::T _tsr(mtp_prof::SEQ_RM); slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1); }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

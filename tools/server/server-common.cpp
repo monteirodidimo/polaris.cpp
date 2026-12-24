@@ -1049,6 +1049,42 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
+// polaris 1167 (MM-DETAIL): the per-image token cap travels with the file bytes as a 12-byte trailer (magic + int32 LE), so that the
+// raw_buffer type and every server path that moves files around stay untouched; process_mtmd_prompt strips it again.
+static const char POLARIS_CAP_MAGIC[8] = { 'P', 'L', 'R', 'S', 'M', 'C', 'A', 'P' };
+
+static void polaris_cap_attach(raw_buffer & b, int cap) {
+    b.insert(b.end(), POLARIS_CAP_MAGIC, POLARIS_CAP_MAGIC + 8);
+    for (int i = 0; i < 4; i++) { b.push_back((uint8_t) (((uint32_t) cap >> (8 * i)) & 0xff)); }
+}
+
+static bool polaris_cap_peek(const raw_buffer & b, int & cap) {
+    if (b.size() < 12 || memcmp(b.data() + b.size() - 12, POLARIS_CAP_MAGIC, 8) != 0) { return false; }
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) { v |= (uint32_t) b[b.size() - 4 + i] << (8 * i); }
+    cap = (int) v;
+    return true;
+}
+
+// POLARIS_MM_DETAIL=1 enables the per-request cap: image_url.detail = low|auto|high (POLARIS_MM_DETAIL_LOW/AUTO/HIGH, default 256/576/1024)
+// or the integer extension image_url.polaris_image_max_tokens. No field = no cap (behaviour unchanged). Returns 0 = no cap.
+static int polaris_detail_cap(const json & image_url) {
+    const char * en = std::getenv("POLARIS_MM_DETAIL");
+    if (!en || std::atoi(en) == 0) { return 0; }
+    auto envi = [](const char * n, int d) { const char * e = std::getenv(n); return (e && *e) ? std::atoi(e) : d; };
+    if (image_url.contains("polaris_image_max_tokens") && image_url.at("polaris_image_max_tokens").is_number_integer()) {
+        const int v = image_url.at("polaris_image_max_tokens").get<int>();
+        return v > 0 ? v : 0;
+    }
+    if (image_url.contains("detail") && image_url.at("detail").is_string()) {
+        const std::string d = image_url.at("detail").get<std::string>();
+        if (d == "low")  { return envi("POLARIS_MM_DETAIL_LOW",  256); }
+        if (d == "auto") { return envi("POLARIS_MM_DETAIL_AUTO", 576); }
+        if (d == "high") { return envi("POLARIS_MM_DETAIL_HIGH", 1024); }
+    }
+    return 0;
+}
+
 server_tokens process_mtmd_prompt(
         mtmd_context * mctx,
         const std::string & prompt,
@@ -1059,9 +1095,17 @@ server_tokens process_mtmd_prompt(
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
     for (auto & file : files) {
-        auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
+        int polaris_cap = 0;
+        const size_t file_len = polaris_cap_peek(file, polaris_cap) ? file.size() - 12 : file.size();
+        auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file_len, is_placeholder, init_opt);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
+        }
+        if (polaris_cap > 0) {
+            // polaris 1167: per-request token cap; the id carries the cap so a KV prefix of the same image at another cap never matches
+            mtmd_bitmap_set_max_tokens(out.bitmap, polaris_cap);
+            const std::string nid = std::string(mtmd_bitmap_get_id(out.bitmap)) + "#cap" + std::to_string(polaris_cap);
+            mtmd_bitmap_set_id(out.bitmap, nid.c_str());
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
@@ -1086,6 +1130,16 @@ server_tokens process_mtmd_prompt(
                                       bitmaps_c_ptr.size());
     if (tokenized != 0) {
         throw std::runtime_error("Failed to tokenize prompt");
+    }
+    // polaris 1161: a request with exactly one image starts encoding it now, while the slot is still being assigned and the
+    // text before the image is prefilled (same key as the later mtmd_batch_encode of that single chunk)
+    {
+        size_t n_img = 0; const mtmd_input_chunk * img = nullptr;
+        for (size_t i = 0; i < chunks.size(); i++) {
+            auto c = mtmd_input_chunks_get(chunks.ptr.get(), i);
+            if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_IMAGE) { n_img++; img = c; }
+        }
+        if (n_img == 1) { mtmd_prefetch_chunk(mctx, img); }
     }
     auto result = server_tokens(chunks, true);
     return result;
@@ -1280,6 +1334,9 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             json image_url = json_value(p, "image_url", json::object());
             std::string url = json_value(image_url, "url", std::string());
             handle_media(out_files, url, opt.media_path);
+            if (const int cap = polaris_detail_cap(image_url); cap > 0 && !out_files.empty()) {
+                polaris_cap_attach(out_files.back(), cap); // polaris 1167
+            }
 
             p["type"] = "media_marker";
             p["text"] = get_media_marker();
