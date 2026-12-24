@@ -7060,3 +7060,236 @@ void ggml_gemm_pq2_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 
     ggml_gemm_pq2_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// 1085: AVX2 kernels for the Q8_0 4x8 repack layout (block_q8_0x4, 8-byte interleave) x Q8_0 activations.
+//
+// Integer math is exact: |w| (vpsignb) x sign-moved y (vpsignb) -> vpmaddubsw (u8 x s8 pair sums, |.| <= 2*128*127 <
+// 2^15, no saturation) -> vpmaddwd with 1 -> s32, summed over the four 8-byte groups of the block. The only fp32
+// operations are one fmadd per (block, row): acc = fma(float(isum), dw * dy, acc), with exactly the same expression and
+// the same block order in GEMV and GEMM, so a row's result does not depend on how many rows share the call
+// (N-invariance). acc keeps the columns as [c0 c1 c0 c1 | c2 c3 c2 c3] (one hadd per row and block, no permute).
+// Enabled only when the repack selection returns the 4x8 trait (GGML_CPU_Q80_REPACK=1, default OFF).
+// ---------------------------------------------------------------------------------------------------------------
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+namespace {
+
+// 8 activation bytes -> every 64-bit lane
+static inline __m256i q80_bcast8(const void * p) {
+    return _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *) p));
+}
+
+// 32 weight bytes (4 columns x 8) . 8 activation bytes broadcast -> 8 x s32 [c0a c0b c1a c1b c2a c2b c3a c3b],
+// ax = |w| must be precomputed by the caller
+static inline __m256i q80_dot(__m256i w, __m256i ax, __m256i yb) {
+    const __m256i sy = _mm256_sign_epi8(yb, w);
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), _mm256_set1_epi16(1));
+}
+
+// the four column scales of a block as [d0 d1 d0 d1 | d2 d3 d2 d3]
+static inline __m256 q80_dw8(const ggml_half * d) {
+    const __m128 d4 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) d));
+    return _mm256_permutevar8x32_ps(_mm256_castps128_ps256(d4), _mm256_setr_epi32(0, 1, 0, 1, 2, 3, 2, 3));
+}
+
+// [c0 c1 c0 c1 | c2 c3 c2 c3] -> 4 columns in order
+static inline __m128 q80_cols(__m256 acc) {
+    return _mm256_castps256_ps128(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(acc), 0x08)));
+}
+
+}  // namespace
+#endif  // AVX2 + FMA + F16C
+
+static void q80_gemv_fast(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const int nb = n / QK8_0;
+    assert(n % QK8_0 == 0);
+    assert(nr == 1);
+    assert(nc % 4 == 0);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / 4; x++) {
+        const block_q8_0x4 * b_ptr = (const block_q8_0x4 *) vx + (x * nb);
+        __m256 acc = _mm256_setzero_ps();
+        for (int l = 0; l < nb; l++) {
+            const uint8_t * bq = (const uint8_t *) b_ptr[l].qs;
+            const __m256i w0 = _mm256_loadu_si256((const __m256i *) (bq));
+            const __m256i w1 = _mm256_loadu_si256((const __m256i *) (bq + 32));
+            const __m256i w2 = _mm256_loadu_si256((const __m256i *) (bq + 64));
+            const __m256i w3 = _mm256_loadu_si256((const __m256i *) (bq + 96));
+            const uint8_t * aq = (const uint8_t *) a_ptr[l].qs;
+            __m256i p = q80_dot(w0, _mm256_sign_epi8(w0, w0), q80_bcast8(aq));
+            p = _mm256_add_epi32(p, q80_dot(w1, _mm256_sign_epi8(w1, w1), q80_bcast8(aq + 8)));
+            p = _mm256_add_epi32(p, q80_dot(w2, _mm256_sign_epi8(w2, w2), q80_bcast8(aq + 16)));
+            p = _mm256_add_epi32(p, q80_dot(w3, _mm256_sign_epi8(w3, w3), q80_bcast8(aq + 24)));
+            const __m256 f  = _mm256_cvtepi32_ps(_mm256_hadd_epi32(p, p));
+            const __m256 sc = _mm256_mul_ps(q80_dw8(b_ptr[l].d), _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[l].d)));
+            acc = _mm256_fmadd_ps(f, sc, acc);
+        }
+        _mm_storeu_ps(s + x * 4, q80_cols(acc));
+    }
+#else
+    ggml_gemv_q8_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+static void q80_gemm_fast(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const int nb = n / QK8_0;
+    assert(n % QK8_0 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 4 == 0);
+
+    // x (weight column group) outermost: the nb*136 B of the group stay in L1/L2 while every 4-row activation tile
+    // sweeps over them, so the weights come from DRAM once per call instead of once per 4 rows
+    for (int x = 0; x < nc / 4; x++) {
+        const block_q8_0x4 * b_ptr = (const block_q8_0x4 *) vx + (x * nb);
+        for (int y = 0; y < nr / 4; y++) {
+            const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb);
+            __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+            for (int l = 0; l < nb; l++) {
+                const uint8_t * bq = (const uint8_t *) b_ptr[l].qs;
+                const uint8_t * aq = (const uint8_t *) a_ptr[l].qs;
+                const __m256i w0 = _mm256_loadu_si256((const __m256i *) (bq));
+                const __m256i w1 = _mm256_loadu_si256((const __m256i *) (bq + 32));
+                const __m256i w2 = _mm256_loadu_si256((const __m256i *) (bq + 64));
+                const __m256i w3 = _mm256_loadu_si256((const __m256i *) (bq + 96));
+                const __m256i a0 = _mm256_sign_epi8(w0, w0);
+                const __m256i a1 = _mm256_sign_epi8(w1, w1);
+                const __m256i a2 = _mm256_sign_epi8(w2, w2);
+                const __m256i a3 = _mm256_sign_epi8(w3, w3);
+                const __m256 dw  = q80_dw8(b_ptr[l].d);
+                for (int m = 0; m < 4; m++) {
+                    __m256i p = q80_dot(w0, a0, q80_bcast8(aq + 8 * m));
+                    p = _mm256_add_epi32(p, q80_dot(w1, a1, q80_bcast8(aq + 32 + 8 * m)));
+                    p = _mm256_add_epi32(p, q80_dot(w2, a2, q80_bcast8(aq + 64 + 8 * m)));
+                    p = _mm256_add_epi32(p, q80_dot(w3, a3, q80_bcast8(aq + 96 + 8 * m)));
+                    const __m256 f  = _mm256_cvtepi32_ps(_mm256_hadd_epi32(p, p));
+                    const __m256 sc = _mm256_mul_ps(dw, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[l].d[m])));
+                    acc[m] = _mm256_fmadd_ps(f, sc, acc[m]);
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                _mm_storeu_ps(s + (y * 4 + m) * bs + x * 4, q80_cols(acc[m]));
+            }
+        }
+    }
+#else
+    ggml_gemm_q8_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 1085b: EXACT mode (GGML_CPU_Q80_REPACK=1; "fast" keeps the 1085 kernels above). Output is bit-identical to the
+// default path (ggml_vec_dot_q8_0_q8_0 / tinyBLAS_Q0_AVX): per output 8 fp32 lanes, lane j = sum of the 4 products at
+// positions 4j..4j+3 of each block, one fma per (block, lane) in block order, then hsum_float_8. The dot8 of chunk g
+// (4 columns x 8 B) yields lane 2c+h = reference lane 2g+h of column c, so acc_g keeps the lanes of 4 columns, no hadd.
+// ---------------------------------------------------------------------------------------------------------------
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+namespace {
+
+// [d0 d0 d1 d1 | d2 d2 d3 d3]
+static inline __m256 q80x_dw(const ggml_half * d) {
+    const __m128 d4 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) d));
+    return _mm256_permutevar8x32_ps(_mm256_castps128_ps256(d4), _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+}
+
+// reproduces hsum_float_8 for the 4 columns: U = (a0+a2)+(a1+a3); out_c = U[2c] + U[2c+1]
+static inline __m128 q80x_epi(__m256 a0, __m256 a1, __m256 a2, __m256 a3) {
+    const __m256 U = _mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3));
+    const __m256 H = _mm256_hadd_ps(U, U);
+    return _mm256_castps256_ps128(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(H), 0x08)));
+}
+
+}  // namespace
+#endif
+
+static void q80_gemv_exact(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const int nb = n / QK8_0;
+    assert(n % QK8_0 == 0);
+    assert(nr == 1);
+    assert(nc % 4 == 0);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / 4; x++) {
+        const block_q8_0x4 * b_ptr = (const block_q8_0x4 *) vx + (x * nb);
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+        for (int l = 0; l < nb; l++) {
+            const uint8_t * bq = (const uint8_t *) b_ptr[l].qs;
+            const uint8_t * aq = (const uint8_t *) a_ptr[l].qs;
+            const __m256 sc = _mm256_mul_ps(q80x_dw(b_ptr[l].d), _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[l].d)));
+            const __m256i w0 = _mm256_loadu_si256((const __m256i *) (bq));
+            const __m256i w1 = _mm256_loadu_si256((const __m256i *) (bq + 32));
+            const __m256i w2 = _mm256_loadu_si256((const __m256i *) (bq + 64));
+            const __m256i w3 = _mm256_loadu_si256((const __m256i *) (bq + 96));
+            acc0 = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(q80_dot(w0, _mm256_sign_epi8(w0, w0), q80_bcast8(aq))), acc0);
+            acc1 = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(q80_dot(w1, _mm256_sign_epi8(w1, w1), q80_bcast8(aq + 8))), acc1);
+            acc2 = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(q80_dot(w2, _mm256_sign_epi8(w2, w2), q80_bcast8(aq + 16))), acc2);
+            acc3 = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(q80_dot(w3, _mm256_sign_epi8(w3, w3), q80_bcast8(aq + 24))), acc3);
+        }
+        _mm_storeu_ps(s + x * 4, q80x_epi(acc0, acc1, acc2, acc3));
+    }
+#else
+    ggml_gemv_q8_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+static void q80_gemm_exact(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const int nb = n / QK8_0;
+    assert(n % QK8_0 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 4 == 0);
+
+    for (int x = 0; x < nc / 4; x++) {
+        const block_q8_0x4 * b_ptr = (const block_q8_0x4 *) vx + (x * nb);
+        for (int y = 0; y < nr / 4; y++) {
+            const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb);
+            __m256 acc[4][4];
+            for (int r = 0; r < 4; r++) for (int g = 0; g < 4; g++) acc[r][g] = _mm256_setzero_ps();
+            for (int l = 0; l < nb; l++) {
+                const uint8_t * bq = (const uint8_t *) b_ptr[l].qs;
+                const uint8_t * aq = (const uint8_t *) a_ptr[l].qs;
+                const __m256 dw = q80x_dw(b_ptr[l].d);
+                __m256 sc[4];
+                for (int r = 0; r < 4; r++) sc[r] = _mm256_mul_ps(dw, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[l].d[r])));
+                for (int g = 0; g < 4; g++) {
+                    const __m256i w  = _mm256_loadu_si256((const __m256i *) (bq + 32 * g));
+                    const __m256i ab = _mm256_sign_epi8(w, w);
+                    for (int r = 0; r < 4; r++) {
+                        const __m256 f = _mm256_cvtepi32_ps(q80_dot(w, ab, q80_bcast8(aq + 32 * g + 8 * r)));
+                        acc[r][g] = _mm256_fmadd_ps(sc[r], f, acc[r][g]);
+                    }
+                }
+            }
+            for (int r = 0; r < 4; r++) {
+                _mm_storeu_ps(s + (y * 4 + r) * bs + x * 4, q80x_epi(acc[r][0], acc[r][1], acc[r][2], acc[r][3]));
+            }
+        }
+    }
+#else
+    ggml_gemm_q8_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+// GGML_CPU_Q80_REPACK: 'f'ast = 1085 kernels (not bit-exact); anything else non-zero = exact
+static bool q80_mode_fast(void) {
+    static const bool fast = [] {
+        const char * e = getenv("GGML_CPU_Q80_REPACK");
+        return e && e[0] == 'f';
+    }();
+    return fast;
+}
+
+void ggml_gemv_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    if (q80_mode_fast()) q80_gemv_fast(n, s, bs, vx, vy, nr, nc); else q80_gemv_exact(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    if (q80_mode_fast()) q80_gemm_fast(n, s, bs, vx, vy, nr, nc); else q80_gemm_exact(n, s, bs, vx, vy, nr, nc);
+}

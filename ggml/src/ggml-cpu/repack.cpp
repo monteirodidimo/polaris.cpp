@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <cassert>
+#include <atomic>
 #include <cstdio>  // for GGML_ASSERT
 
 #include "repack.h"
@@ -5317,6 +5318,20 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
 }  // namespace ggml::cpu::repack
 
+// 1085: Q8_0 AVX2 4x8 repack, opt-in. GGML_CPU_Q80_REPACK: unset/0 = off (vec_dot path), 1 = on, bit-exact (1085b),
+// "fast" = on with the 1085 kernels (not bit-identical to the default path).
+// polaris 1162: a caller (the mmproj clip loader, POLARIS_MM_REPACK=1) can force the exact repack on for the tensors it allocates
+// without turning it on for the whole process (the LLM tensors on the CPU keep following the env).
+static std::atomic<int> g_q80_repack_force{0};
+void ggml_cpu_repack_q80_force(int on) { g_q80_repack_force.store(on); }
+static bool ggml_cpu_q80_repack_enabled(void) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CPU_Q80_REPACK");
+        return e && e[0] && e[0] != '0';
+    }();
+    return on || g_q80_repack_force.load() != 0;
+}
+
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
     // instance for Q1_0
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
@@ -5504,6 +5519,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q8_0) {
+        if (ggml_cpu_has_avx2() && ggml_cpu_q80_repack_enabled()) {
+            const char * nf = getenv("GGML_CPU_Q80_NAME");  // debug: restrict the Q8_0 repack to tensors whose name contains nf
+            if (nf && *nf && !strstr(cur->name, nf)) { return nullptr; }
+            if (cur->ne[1] % 4 == 0 && cur->ne[0] % QK8_0 == 0) {
+                return &q8_0_4x8_q8_0;
+            }
+        }
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 4 == 0) {
                 return &q8_0_4x8_q8_0;
