@@ -104,6 +104,14 @@ limite de potência por fase e a atenção v2 com split por waves.
   este repositório.
 - **Vulnerabilidades:** ver [SECURITY.md](SECURITY.md).
 
+### O que foi removido do fork
+
+Para reduzir a superfície de dependências, esta branch não traz o que o build acima não usa: código-fonte da
+Web UI (o servidor compila sem UI embutida), scripts Python de conversão e seus `requirements`, Dockerfiles,
+Nix, o CI do upstream e o exemplo Android. Para converter modelos ou usar essas partes, use o
+[llama.cpp](https://github.com/ggml-org/llama.cpp) ou o [fork da PrismML](https://github.com/PrismML-Eng/llama.cpp).
+A documentação herdada em `docs/` e nos `README` de `tools/` ainda pode citá-las.
+
 ### Mais
 
 [Arquitetura](docs/arch/README.md). A documentação do llama.cpp continua em [`docs/`](docs/).
@@ -131,6 +139,10 @@ at 115 W (~22 at 145 W, earlier build), ~133 t/s pp512 at 115 W, 32k context wit
 Verification: future `v*` releases carry build provenance (`gh attestation verify <file> --repo
 monteirodidimo/polaris.cpp`). CI builds and runs CPU tests only; GPU tests run on the author's own hardware.
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
+
+Removed from this fork (not used by the build): Web UI sources, Python conversion scripts and their
+requirements, Dockerfiles, Nix, upstream CI and the Android example. Use upstream llama.cpp or PrismML's fork
+for those; inherited docs may still mention them.
 
 Build and run: see the commands above. License: [MIT](LICENSE). Credits: llama.cpp / ggml, PrismML,
 Mesa RADV/ACO.

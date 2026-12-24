@@ -22,6 +22,15 @@ The project is maintained on a best-effort basis. Please allow 90 days for a fix
 If the problem also exists in unmodified llama.cpp, report it to
 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/security) as well.
 
+### Code scanning (CodeQL) triage
+
+Most CodeQL findings are in code this fork inherits unchanged: files or lines identical to the fork base
+[`751851bfd`](https://github.com/PrismML-Eng/llama.cpp/commit/751851bfd) (PrismML's llama.cpp), and vendored
+third-party code. Those alerts are dismissed as *won't fix* with that reason. This is a triage decision, **not**
+a claim that they are false positives: they remain visible under "Closed" in code scanning. Alerts on lines
+changed by this fork are reviewed one by one. Shaders (GLSL) are not analyzed by CodeQL, and the scan does
+not build tests or examples.
+
 The sections below are inherited from llama.cpp and still apply.
 
 ### Requirements
