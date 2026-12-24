@@ -1,6 +1,6 @@
 #version 450
 // MC5 (patch 1029, GGML_VK_POLARIS_LUT243_PRE=1): per-activation pre-pass of the PTQ1_0 LUT243 GEMV (docs/arch/mtp-multicol-v2.md section 3.1).
-// polaris.cpp -- Dono: Sonnet.  Computes EVERY 243-entry table of the activation y (NUM_COLS columns of K floats) once:
+// polaris.cpp --  Computes EVERY 243-entry table of the activation y (NUM_COLS columns of K floats) once:
 //   T[ib][step][slot][col][244] f32, step 0..12 (0 = qh, positions (24, 25), 81 valid entries; 1 + 2 ch + h = qs positions (4 ch + h, 4 ch + h + 2), 243 entries), slot 0/1 = position pa/pb of the step,
 //   entry stride 244 (as T243_STRIDE of the GEMV), step stride T243_PSTEP = round16(2 * NUM_COLS * 244) floats (64 B aligned).
 // One workgroup = one (ib, step); lane t = entry j = t of every (slot, col) table. SAME fma chain as build243 in ptq1_0_x4_gemv_lut32.comp (i = 0..4, qh 1..4: dg0 * y first, then fma): bit-exact.

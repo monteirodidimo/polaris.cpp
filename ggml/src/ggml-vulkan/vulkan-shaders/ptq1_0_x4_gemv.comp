@@ -8,7 +8,7 @@
 #if NUM_COLS != 1
 #error "ptq1_0_x4_gemv.comp: multi-column variant not implemented yet"
 #endif
-// polaris.cpp -- GEMV PTQ1_0 para gfx803 (GCN4, wave64, RADV/ACO).  Dono: Sonnet (src/shaders).
+// polaris.cpp -- GEMV PTQ1_0 para gfx803 (GCN4, wave64, RADV/ACO).
 // y[N] = W[N x K] * x[K],  W em PTQ1_0 repackado K2-R4 (ver src/repack/ptq1_0_x4.h).
 //
 // K1  y residente em VGPR: cada lane guarda os 20 floats de ativacao do seu "item" (uma palavra

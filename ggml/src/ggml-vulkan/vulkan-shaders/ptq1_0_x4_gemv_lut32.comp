@@ -1,7 +1,7 @@
 #version 450
 // Integrated from polaris.cpp src/shaders/ptq1_0_gemv_lut32.comp (patches 0004, 0005: NUM_COLS up to 8 in column groups). Weights in the IBCH layout (pc.ibmajor = 2) or rg-major (0).
 // Defines set by vulkan-shaders-gen.cpp: NUM_COLS (1..8), LUT32_LDS (0 = shuffle variant), PART_COLMAJOR=1 (partials [col][slice][row] for ptq1_0_x4_reduce.comp).
-// polaris.cpp -- GEMV PTQ1_0 K4b: LUT dividida 3+2 trits POR WAVE, sem barreira de workgroup, gfx803 (wave64).  Dono: Sonnet.
+// polaris.cpp -- GEMV PTQ1_0 K4b: LUT dividida 3+2 trits POR WAVE, sem barreira de workgroup, gfx803 (wave64).
 // out[c][N] = W[N x K] * y[c][K], c = 0..NUM_COLS-1. Mesmo repack K2-R4 (112 B/4 linhas) e mesmo reduce do v1/v0.
 // Modelo C++ lane-a-lane: tests/kernel/lut32_model.h (emulate_lut32) -- manter a ordem das operacoes igual.
 //

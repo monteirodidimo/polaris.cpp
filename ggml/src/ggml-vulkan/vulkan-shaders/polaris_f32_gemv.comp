@@ -1,5 +1,5 @@
 #version 450
-// polaris.cpp -- GEMV F32 "baixo" (poucas linhas, K grande) para gfx803 (GCN4, wave64, RADV/ACO). Dono: Sonnet.
+// polaris.cpp -- GEMV F32 "baixo" (poucas linhas, K grande) para gfx803 (GCN4, wave64, RADV/ACO).
 // Fonte da verdade do shader polaris_f32_gemv.comp do patch 1003 (fork PrismML); modelo numerico em
 // tests/kernel/test_f32_gemv_fwht_model.cpp; metodo em docs/arch/f32-gemv-gcn.md.
 //

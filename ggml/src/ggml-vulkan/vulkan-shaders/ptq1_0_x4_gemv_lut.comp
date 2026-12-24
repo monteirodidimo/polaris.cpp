@@ -1,6 +1,6 @@
 #version 450
 // Integrated from polaris.cpp src/shaders/ptq1_0_gemv_lut.comp (PART_COLMAJOR=1: partials [col][slice][row] for ptq1_0_x4_reduce.comp).
-// polaris.cpp -- GEMV PTQ1_0 K4: LUT estilo T-MAC na LDS, gfx803 (wave64, RADV/ACO).  Dono: Sonnet.
+// polaris.cpp -- GEMV PTQ1_0 K4: LUT estilo T-MAC na LDS, gfx803 (wave64, RADV/ACO).
 // out[c][N] = W[N x K] * y[c][K], c = 0..NUM_COLS-1 (NUM_COLS = 1..4: K+1 posicoes do MTP), pesos lidos 1x.
 // W em PTQ1_0 repackado K2-R4 (src/repack/ptq1_0_x4.h), o MESMO layout do v0 (nada de layout novo).
 // Modelo C++ lane-a-lane: tests/kernel/lut_model.h (emulate_lut) -- manter as duas ordens de operacao iguais.

@@ -1,7 +1,7 @@
 #version 450
 // Integrated from polaris.cpp src/shaders/ptq1_0_ibch_tperm.comp (patch 0004).
 // polaris.cpp -- permutacao FORA DE LUGAR de um tensor PTQ1_0 entre o layout ggml e o layout IBCH ([ib][ch][rg], src/repack/ptq1_0_x4.h).
-// Dono: Sonnet. Modelo C++ exato: tests/kernel/test_ibch_perm_model.cpp.
+// Modelo C++ exato: tests/kernel/test_ibch_perm_model.cpp.
 //
 // IBCH e uma TRANSPOSTA de matriz de palavras de 32 bits (N = linhas, m = nb*7 palavras por linha):
 //   dir 0 (ggml -> ibch): src [N][m] (linha-major), dst [m][N];  dst[C*N + linha] = src[linha*m + C]
