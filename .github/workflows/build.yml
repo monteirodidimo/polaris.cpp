@@ -1,0 +1,49 @@
+name: build
+
+# Compila CPU + Vulkan e roda testes de CPU. Nada é executado em GPU.
+# Sem -march: o CI usa apenas AVX2/FMA/F16C/BMI2 (o build das medições usa -march=broadwell).
+
+on:
+  push:
+    branches: [polaris]
+  pull_request:
+    branches: [polaris]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-vulkan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential ninja-build libssl-dev \
+            libvulkan-dev glslc glslang-tools spirv-headers mesa-vulkan-drivers
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
+            -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+            -DLLAMA_USE_PREBUILT_UI=OFF
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: CPU tests (no model downloads)
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 900 \
+            -R '^(test-tokenizer-0-.*|test-sampling|test-grammar-parser|test-grammar-integration|test-llama-grammar|test-batch-alloc|test-json-schema-to-grammar|test-quantize-fns|test-rope|test-kv-mean-center|test-prism-hadamard-skip|test-moe-weighted-reduce|test-server-component)$'

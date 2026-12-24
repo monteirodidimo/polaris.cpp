@@ -84,7 +84,7 @@ limite de potência por fase e a atenção v2 com split por waves.
 ## Verificação
 
 - **Proveniência dos binários.** Os releases futuros (tags `v*`) são compilados pelo GitHub Actions
-  (`.github/workflows/release.yml`), com `SHA256SUMS` e atestado de proveniência. Para conferir:
+  ([release.yml](.github/workflows/release.yml)), com `SHA256SUMS` e atestado de proveniência. Para conferir:
 
   ```bash
   sha256sum -c SHA256SUMS
