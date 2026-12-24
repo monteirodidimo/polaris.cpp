@@ -1,151 +1,109 @@
-# llama.cpp
+<p align="center"><img src="docs/brand/polaris-logo.png" alt="polaris.cpp" width="420"></p>
 
-> [!IMPORTANT]
-> **This is the PrismML fork of llama.cpp**, the main line behind the [Bonsai](https://huggingface.co/collections/prism-ml/bonsai) models (branch `prism`, developed as `prism-v7`). It tracks current mainline llama.cpp and adds the fork's low-bit formats and runtime features on top.
->
-> **New here? Start with the [Bonsai-demo](https://github.com/PrismML-Eng/Bonsai-demo) repo.** It downloads the right models and the correct prebuilt binaries for your hardware/backend automatically.
->
-> **Which ternary model file to use:**
->
-> - `*-PQ2_0.gguf` (fork group-128, ggml id 142): preferred on Metal, CUDA, HIP and CPU. About 6% smaller than group-64.
-> - `*-Q2_0_g64.gguf` / 27B `*-Q2_g64.gguf` (official group-64, ggml id 42): runs on every backend here AND on mainline llama.cpp. If unsure, use this. Newer model releases name this file plain `*-Q2_0.gguf`.
-> - `*-Q2_0.gguf` on OLDER model repos is the **deprecated legacy format** (group 128 stored as id 42). It does not load on these builds; the error tells you which file to get instead. If you must run it, use the frozen [`prism-v5`](https://github.com/PrismML-Eng/llama.cpp/tree/prism-v5) line and its final release [`prism-b9601`](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b9601-68faa14).
->
-> **Speculative decoding (dspark)** is supported via mainline's draft-dspark plus fork patches. Drafters published for older model releases need a one-time conversion with `gguf-dspark-to-dflash` (see [SPECULATIVE.md](https://github.com/PrismML-Eng/Bonsai-demo/blob/main/SPECULATIVE.md) in Bonsai-demo); newer releases ship ready-to-use drafters.
->
-> Do NOT build from `prism-v6` (stale mid-migration snapshot) and do NOT mix this fork's `ggml-*` libraries with a stock llama.cpp build.
+# polaris.cpp
 
----
+[Português](#português) · [English](#english)
 
-![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
+## Português
 
-<div align="center">
+**Inferência de LLMs em GPUs AMD Polaris (RX 470/480/570/580, gfx803).**
+Fork do [llama.cpp da PrismML](https://github.com/PrismML-Eng/llama.cpp) com kernels Vulkan feitos para a
+GCN4: wave64, sem dp4a, sem fp16 rápido e sem matrix cores. O objetivo é rodar qualquer modelo mais
+rápido nessas placas; o primeiro alvo é o Ternary-Bonsai 2.5 27B (PTQ1_0).
 
-<b>LLM inference in C/C++</b>
+> Em desenvolvimento. As otimizações são, em geral, opt-in por variável de ambiente.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?filter=v*&color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v0)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+### Hardware
 
-[ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/issues?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3Aallozaur%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Alhez%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+RX 580 8GB (2304SP; a 2048SP também é alvo), Linux, Mesa RADV/ACO, Vulkan.
+CPU x86-64 com AVX2 + FMA (medido num Xeon E5-2680 v4).
 
-</div>
+### Números
 
-## Quick start
+Ternary-Bonsai 2.5 27B PTQ1_0, 100% na GPU, RX 580 8GB, limite de potência de 115 W salvo indicação.
+Medidos em 24/12/2026 no código do commit `986c3fae8` ou em builds anteriores; **o código desta branch inclui mudanças
+posteriores que não entram nestes números**.
 
-A few options to get `llama.cpp` installed on your machine:
+| Medida | tokens/s | Condição |
+|---|---|---|
+| Chat com MTP (n=1) | ~32 | alta aceitação do rascunho (39/40); varia com o texto e a amostragem |
+| Geração com MTP (n=1), bench | ~30 | |
+| Geração (tg128) | ~20 | sem MTP, 115 W |
+| Geração (tg128) | ~21,5 / ~22 | sem MTP, 130 W / 145 W (build anterior) |
+| Prefill (pp512) | ~133 | 115 W |
+| Prefill (pp512) | ~149 / ~162 | 130 W / 145 W (build anterior) |
+| Prefill (pp512) | ~175–181 | sem limite de potência; o 181 usa variáveis fora da configuração abaixo |
+| Contexto | 32k | KV q8_0 |
+
+A saída com MTP foi idêntica à sem MTP (30/30 prompts, greedy) dentro da mesma configuração. Entre
+configurações diferentes (por exemplo KV q8_0 contra f16) há divergências pequenas.
+
+### PrismML x polaris.cpp
+
+_TBD: comparativo na mesma máquina e no mesmo limite de potência._
+
+| Medida | PrismML | polaris.cpp |
+|---|---|---|
+| tg128 | TBD | TBD |
+| pp512 | TBD | TBD |
+| Chat com MTP | TBD | TBD |
+| J/token | TBD | TBD |
+
+### Compilar
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+git clone -b polaris https://github.com/monteirodidimo/polaris.cpp && cd polaris.cpp
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
+  -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+  -DCMAKE_C_FLAGS=-march=broadwell -DCMAKE_CXX_FLAGS=-march=broadwell
+cmake --build build -j
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+### Rodar
 
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+GGML_VK_POLARIS_PF_INT8=l16 GGML_VK_POLARIS_V16X=1 \
+./build/bin/llama-server -m Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 32768 -np 1 --min-p 0.0 \
+  --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-n-min 0 --spec-draft-p-min 0 \
+  -ctkd q8_0 -ctvd q8_0 --spec-draft-window 4096
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Built-in web UI against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+| Variável | Efeito |
+|---|---|
+| `GGML_VK_POLARIS_PF_INT8=l16` | prefill com ativações int16 |
+| `GGML_VK_POLARIS_V16X=1` | GEMV V16 para N=1..4 (decode e verificação do MTP) |
+| `GGML_VK_POLARIS_GDNCONV=0` | desliga a fusão da convolução do GDN (ligada por padrão em GCN) |
+| `GGML_VK_POLARIS_ATTORDER=1`, `GGML_VK_POLARIS_GDNRAW=1` | reordenação na atenção e gates crus no GDN (experimentais) |
+| `GGML_VK_POLARIS_FA2=1` (+ `_SPLIT2`, `_RBATCH`, `_BATCH=4`) | atenção v2 no decode (experimental) |
+| `POLARIS_MM_WEIGHTS=host` | visão: pesos do mmproj na RAM e conta na GPU |
+| `POLARIS_CKPT_*`, `POLARIS_CACHE_*` | cache de prompt 2.0, com camada em disco (opt-in) |
+| `POLARIS_POWER_*` | governador de energia e limite de potência por fase (opt-in; precisa de permissão de escrita no sysfs da GPU) |
 
-## Description
+### Mais
 
-The main goal of `llama.cpp` is to enable LLM (and VLM) inference with minimal setup and state-of-the-art performance on
-a wide range of hardware - locally and in the cloud.
+[Arquitetura](docs/arch/README.md). A documentação do llama.cpp continua em [`docs/`](docs/).
 
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
+### Créditos
 
-The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-org/ggml) library.
+- [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp), dos autores do ggml.
+- [PrismML](https://github.com/PrismML-Eng/llama.cpp): fork base, formato PTQ1_0 e os modelos Bonsai.
+- Mesa RADV / ACO.
 
-## Supported backends
+### Licença
 
-| Backend | Target devices |
-| --- | --- |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [CANN](docs/build.md#cann) | Ascend NPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
-| [HIP](docs/build.md#hip) | AMD GPU |
-| [Hexagon](docs/backend/snapdragon/README.md) | Snapdragon |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel GPU |
-| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
-| [Vulkan](docs/build.md#vulkan) | GPU |
-| [WebGPU](docs/build.md#webgpu) | All |
-| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
+[MIT](LICENSE). Copyright (c) 2023-2026 The ggml authors; Copyright (c) 2026 Didimo Monteiro.
+Componentes de terceiros mantêm os próprios avisos.
 
-## Documentation
+## English
 
-#### Tools
+LLM inference for AMD Polaris GPUs (RX 470/480/570/580, gfx803): a fork of PrismML's llama.cpp with Vulkan
+kernels written for GCN4. Work in progress; optimizations are mostly opt-in through environment variables.
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [GBNF grammars](grammars/README.md)
+Ternary-Bonsai 2.5 27B (PTQ1_0) on an RX 580 8GB at 115 W: ~32 t/s chat with MTP (high draft acceptance),
+~20 t/s tg128 (~22 at 145 W, earlier build), ~133 t/s pp512 (~175–181 uncapped, the top figure with extra
+settings), 32k context with q8_0 KV cache. These were measured at commit `986c3fae8` or earlier builds, not
+on later changes in this branch. PrismML comparison: TBD.
 
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Build and run: see the commands above. License: [MIT](LICENSE). Credits: llama.cpp / ggml, PrismML,
+Mesa RADV/ACO.
